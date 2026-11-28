@@ -229,7 +229,11 @@ function bindEvents() {
       return;
     }
     errorEl.hidden = true;
-    image.hidden = false;
+    // 原图加载期间先保持隐藏，等 beginOriginal() 里的 decode() 完成后
+    // 再统一显示，避免加载文案和图片同时占位。
+    if (viewMode !== "original-loading") {
+      image.hidden = false;
+    }
     if (zoom.scale > ZOOM_MIN + 0.001) {
       clampLightboxZoom();
       applyLightboxZoom();
@@ -244,6 +248,17 @@ function bindEvents() {
   image.addEventListener("lostpointercapture", endLightboxDrag);
 
   dialog.addEventListener("close", cleanupLightbox);
+
+  window.addEventListener("resize", () => {
+    if (!dialog.open || !image || image.hidden) {
+      return;
+    }
+    if (zoom.scale <= ZOOM_MIN + 0.001) {
+      return;
+    }
+    clampLightboxZoom();
+    applyLightboxZoom();
+  });
 
   document.addEventListener("keydown", (event) => {
     if (!dialog.open) {
@@ -397,9 +412,8 @@ function beginOriginal(token, imageId) {
   cancelOriginalLoad();
   viewMode = "original-loading";
   originalLoading = true;
-  image.removeAttribute("src");
+  // 保留当前 <img>、预览 src 以及缩放/平移状态，等原图预加载完成后再替换。
   image.hidden = true;
-  resetLightboxZoom();
   errorEl.hidden = true;
   loadingEl.hidden = false;
   loadingEl.textContent = "正在加载原图…";
@@ -410,19 +424,36 @@ function beginOriginal(token, imageId) {
   loader.decoding = "async";
   loader.src = imageStreamUrl(imageId, "original");
 
-  const onLoad = () => {
+  const onLoad = async () => {
     if (token !== loadToken || image.dataset.imageId !== imageId) {
       return;
     }
     originalLoader = null;
-    viewMode = "original";
-    originalLoading = false;
-    originalIds.add(imageId);
+    // 预加载已完成，把原图交给灯箱原有的 <img>，再等它自己解码完成。
+    // 不替换 DOM 元素，也不清空/恢复 src。
     image.src = loader.currentSrc || loader.src;
+    try {
+      if (typeof image.decode === "function") {
+        await image.decode();
+      }
+    } catch {
+      if (token === loadToken && image.dataset.imageId === imageId) {
+        failOriginal();
+      }
+      return;
+    }
+    if (token !== loadToken || image.dataset.imageId !== imageId) {
+      return;
+    }
     image.hidden = false;
     loadingEl.hidden = true;
     errorEl.hidden = true;
+    viewMode = "original";
+    originalLoading = false;
+    originalIds.add(imageId);
     updateOriginalButton();
+    clampLightboxZoom();
+    applyLightboxZoom();
   };
 
   const onError = () => {
@@ -556,22 +587,70 @@ function cleanupLightbox() {
 
 function lightboxViewportSize() {
   const style = window.getComputedStyle(stage);
-  const paddingX =
-    (parseFloat(style.paddingLeft) || 0) +
-    (parseFloat(style.paddingRight) || 0);
-  const paddingY =
-    (parseFloat(style.paddingTop) || 0) +
-    (parseFloat(style.paddingBottom) || 0);
+  const paddingLeft = parseFloat(style.paddingLeft) || 0;
+  const paddingRight = parseFloat(style.paddingRight) || 0;
+  const paddingTop = parseFloat(style.paddingTop) || 0;
+  const paddingBottom = parseFloat(style.paddingBottom) || 0;
+  const width = Math.max(
+    0,
+    stage.clientWidth - paddingLeft - paddingRight,
+  );
+  const height = Math.max(
+    0,
+    stage.clientHeight - paddingTop - paddingBottom,
+  );
   return {
-    width: Math.max(0, stage.clientWidth - paddingX),
-    height: Math.max(0, stage.clientHeight - paddingY),
+    width,
+    height,
+    centerX: paddingLeft + width / 2,
+    centerY: paddingTop + height / 2,
   };
+}
+
+// 与悬停大图一致：缩放通过 width/height + left/top 完成，
+// 不使用 transform，避免合成层继续复用低分辨率栅格。
+function lightboxBaseImageSize() {
+  const viewport = lightboxViewportSize();
+  const naturalWidth = image ? image.naturalWidth : 0;
+  const naturalHeight = image ? image.naturalHeight : 0;
+  if (
+    !naturalWidth ||
+    !naturalHeight ||
+    !viewport.width ||
+    !viewport.height
+  ) {
+    return { width: 0, height: 0 };
+  }
+  const fit = Math.min(
+    1,
+    viewport.width / naturalWidth,
+    viewport.height / naturalHeight,
+  );
+  return {
+    width: naturalWidth * fit,
+    height: naturalHeight * fit,
+  };
+}
+
+function clearLightboxZoomStyle() {
+  if (!image) {
+    return;
+  }
+  image.style.position = "";
+  image.style.left = "";
+  image.style.top = "";
+  image.style.width = "";
+  image.style.height = "";
+  image.style.maxWidth = "";
+  image.style.maxHeight = "";
+  image.style.transform = "";
 }
 
 function clampLightboxZoom() {
   const viewport = lightboxViewportSize();
-  const imageWidth = image.offsetWidth * zoom.scale;
-  const imageHeight = image.offsetHeight * zoom.scale;
+  const base = lightboxBaseImageSize();
+  const imageWidth = base.width * zoom.scale;
+  const imageHeight = base.height * zoom.scale;
   const maxX = Math.max(0, (imageWidth - viewport.width) / 2);
   const maxY = Math.max(0, (imageHeight - viewport.height) / 2);
   zoom.x = Math.min(maxX, Math.max(-maxX, zoom.x));
@@ -579,11 +658,30 @@ function clampLightboxZoom() {
 }
 
 function applyLightboxZoom() {
-  image.style.transform = `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.scale})`;
-  stage.classList.toggle(
-    "is-zoomed",
-    zoom.scale > ZOOM_MIN + 0.001,
-  );
+  if (!image) {
+    return;
+  }
+  const zoomed = zoom.scale > ZOOM_MIN + 0.001;
+  stage.classList.toggle("is-zoomed", zoomed);
+  if (!zoomed) {
+    clearLightboxZoomStyle();
+    return;
+  }
+  const viewport = lightboxViewportSize();
+  const base = lightboxBaseImageSize();
+  if (!base.width || !base.height) {
+    clearLightboxZoomStyle();
+    return;
+  }
+  const width = base.width * zoom.scale;
+  const height = base.height * zoom.scale;
+  const left = viewport.centerX - width / 2 + zoom.x;
+  const top = viewport.centerY - height / 2 + zoom.y;
+  image.style.left = `${left}px`;
+  image.style.top = `${top}px`;
+  image.style.width = `${width}px`;
+  image.style.height = `${height}px`;
+  image.style.transform = "";
 }
 
 function resetLightboxZoom() {
@@ -592,9 +690,7 @@ function resetLightboxZoom() {
   zoom.y = 0;
   zoom.dragging = false;
   zoom.pointerId = null;
-  if (image) {
-    image.style.transform = "";
-  }
+  clearLightboxZoomStyle();
   if (stage) {
     stage.classList.remove("is-zoomed", "is-dragging");
   }
@@ -612,8 +708,9 @@ function zoomLightboxAt(clientX, clientY, factor) {
     return;
   }
   const rect = stage.getBoundingClientRect();
-  const offsetX = clientX - (rect.left + rect.width / 2);
-  const offsetY = clientY - (rect.top + rect.height / 2);
+  const viewport = lightboxViewportSize();
+  const offsetX = clientX - (rect.left + viewport.centerX);
+  const offsetY = clientY - (rect.top + viewport.centerY);
   const ratio = nextScale / zoom.scale;
   zoom.x = offsetX - (offsetX - zoom.x) * ratio;
   zoom.y = offsetY - (offsetY - zoom.y) * ratio;

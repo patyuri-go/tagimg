@@ -63,16 +63,18 @@ body.lightbox-open {
   box-shadow: 0 8px 28px rgb(16 24 40 / 18%);
 }
 
-/* 灯箱内滚轮缩放与拖动平移。 */
+/* 灯箱内滚轮缩放与拖动平移。缩放使用 width/height + left/top，
+   和悬停大图保持一致，避免 transform 合成层复用旧栅格。 */
 .image-lightbox-stage .lightbox-image {
-  transform-origin: center center;
-  will-change: transform;
   user-select: none;
   -webkit-user-drag: none;
   touch-action: none;
 }
 
 .image-lightbox-stage.is-zoomed .lightbox-image {
+  position: absolute;
+  max-width: none;
+  max-height: none;
   cursor: grab;
 }
 
