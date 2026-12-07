@@ -155,6 +155,18 @@ target_link_libraries(tagimg_io PUBLIC
     CURL::libcurl
 )
 
+# Drogon 请求体「推改拉」适配器：依赖 Drogon 的流式读取 API，
+# 与只依赖 CURL 的 tagimg_io 分开，避免通用读写层被 Web 框架绑定。
+add_library(tagimg_drogon_io STATIC
+    src/drogon-patch/queued_body_reader.cpp
+)
+target_include_directories(tagimg_drogon_io PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(tagimg_drogon_io PUBLIC
+    Drogon::Drogon
+)
+
 add_library(tagimg_image STATIC
     src/image/animated_avif.cpp
     src/image/image_metadata.cpp
@@ -239,6 +251,7 @@ target_include_directories(tagimg_http PUBLIC
 )
 target_link_libraries(tagimg_http PUBLIC
     tagimg_cache
+    tagimg_drogon_io
     tagimg_image
     tagimg_job
     tagimg_request
@@ -307,6 +320,13 @@ add_executable(tagimg_cache_smoke
 target_link_libraries(tagimg_cache_smoke PRIVATE
     tagimg_cache
     tagimg_config
+)
+
+add_executable(tagimg_queued_body_reader_smoke
+    tools/queued_body_reader_smoke.cpp
+)
+target_link_libraries(tagimg_queued_body_reader_smoke PRIVATE
+    tagimg_drogon_io
 )
 
 message(STATUS "tagimg: C++ dependencies resolved")

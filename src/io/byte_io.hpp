@@ -18,7 +18,8 @@ namespace tagimg::io {
 
 enum class ByteIoError {
   InvalidArgument, // 参数非法，或对已结束的写流继续 write
-  Io,              // 底层读写失败（含连接中断、磁盘错误）
+  Io,              // 底层读写失败（磁盘错误、解析失败等）
+  Disconnected,    // 对端连接已断开
   Aborted,         // 被 abort() 打断
   Closed,          // 底层资源已关闭/失效，无法继续
 };
@@ -30,6 +31,8 @@ to_string(ByteIoError error) noexcept {
     return "InvalidArgument";
   case ByteIoError::Io:
     return "Io";
+  case ByteIoError::Disconnected:
+    return "Disconnected";
   case ByteIoError::Aborted:
     return "Aborted";
   case ByteIoError::Closed:
