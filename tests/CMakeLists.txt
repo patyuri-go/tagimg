@@ -1,0 +1,93 @@
+include(GoogleTest)
+
+# 让测试源文件以 "support/xxx.hpp" 的形式引用共享 fixture。
+include_directories(${CMAKE_CURRENT_SOURCE_DIR})
+
+# 测试代码统一使用 gmock（`MOCK_METHOD` 需要 gmock 头），
+# 入口用 GTest::gtest_main；需要 libvips 初始化的套件改用 GTest::gtest
+# 加 support/main_vips.cpp。
+
+add_executable(tagimg_cache_test
+    cache_store_test.cpp
+)
+target_link_libraries(tagimg_cache_test PRIVATE
+    tagimg_cache
+    tagimg_config
+    GTest::gtest_main
+)
+gtest_discover_tests(tagimg_cache_test)
+
+add_executable(tagimg_drogon_io_test
+    drogon_io_test.cpp
+)
+target_link_libraries(tagimg_drogon_io_test PRIVATE
+    tagimg_drogon_io
+    GTest::gtest_main
+)
+gtest_discover_tests(tagimg_drogon_io_test)
+
+add_executable(tagimg_io_test
+    io/http_upload_test.cpp
+    io/download_reader_test.cpp
+)
+target_link_libraries(tagimg_io_test PRIVATE
+    tagimg_io
+    GTest::gmock
+    GTest::gtest_main
+)
+gtest_discover_tests(tagimg_io_test)
+
+add_executable(tagimg_image_test
+    image/image_processor_test.cpp
+    support/main_vips.cpp
+)
+target_link_libraries(tagimg_image_test PRIVATE
+    tagimg_image
+    GTest::gmock
+    GTest::gtest
+)
+gtest_discover_tests(tagimg_image_test)
+
+add_executable(tagimg_ai_test
+    ai/tagger_test.cpp
+    ai/embedder_test.cpp
+    ai/health_test.cpp
+)
+target_link_libraries(tagimg_ai_test PRIVATE
+    tagimg_ai
+    GTest::gmock
+    GTest::gtest_main
+)
+gtest_discover_tests(tagimg_ai_test)
+
+add_executable(tagimg_db_test
+    db/embeddings_test.cpp
+    db/rescan_test.cpp
+    db/delete_artworks_test.cpp
+    db/delete_images_test.cpp
+)
+target_link_libraries(tagimg_db_test PRIVATE
+    tagimg_config
+    tagimg_db
+    GTest::gmock
+    GTest::gtest_main
+)
+# DB 测试要读仓库根目录的 config.json（或 TAGIMG_TEST_CONFIG），
+# 因此显式指定工作目录。
+gtest_discover_tests(tagimg_db_test
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+)
+
+add_executable(tagimg_job_test
+    job/scan_job_test.cpp
+    job/add_job_test.cpp
+    job/rescan_artwork_job_test.cpp
+    support/main_vips.cpp
+)
+target_link_libraries(tagimg_job_test PRIVATE
+    tagimg_config
+    tagimg_job
+    GTest::gmock
+    GTest::gtest
+)
+gtest_discover_tests(tagimg_job_test)

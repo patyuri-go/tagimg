@@ -57,52 +57,6 @@ target_link_libraries(tagimg_ai PUBLIC
     tagimg_io
 )
 
-add_executable(tagimg_tag_smoke
-    tools/tag_smoke.cpp
-)
-target_link_libraries(tagimg_tag_smoke PRIVATE
-    tagimg_ai
-)
-
-add_executable(tagimg_clip_smoke
-    tools/clip_smoke.cpp
-)
-target_link_libraries(tagimg_clip_smoke PRIVATE
-    tagimg_ai
-)
-
-add_executable(tagimg_clip_db_smoke
-    tools/clip_db_smoke.cpp
-)
-target_link_libraries(tagimg_clip_db_smoke PRIVATE
-    tagimg_config
-    tagimg_db
-)
-
-add_executable(tagimg_rescan_db_smoke
-    tools/rescan_db_smoke.cpp
-)
-target_link_libraries(tagimg_rescan_db_smoke PRIVATE
-    tagimg_config
-    tagimg_db
-)
-
-add_executable(tagimg_delete_artworks_smoke
-    tools/delete_artworks_smoke.cpp
-)
-target_link_libraries(tagimg_delete_artworks_smoke PRIVATE
-    tagimg_config
-    tagimg_db
-)
-
-add_executable(tagimg_delete_images_smoke
-    tools/delete_images_smoke.cpp
-)
-target_link_libraries(tagimg_delete_images_smoke PRIVATE
-    tagimg_config
-    tagimg_db
-)
-
 add_library(tagimg_config STATIC
     src/common/config.cpp
 )
@@ -227,22 +181,6 @@ target_link_libraries(tagimg_job PUBLIC
     Threads::Threads
 )
 
-add_executable(tagimg_scan_smoke
-    tools/scan_smoke.cpp
-)
-target_link_libraries(tagimg_scan_smoke PRIVATE
-    tagimg_config
-    tagimg_job
-)
-
-add_executable(tagimg_job_smoke
-    tools/job_smoke.cpp
-)
-target_link_libraries(tagimg_job_smoke PRIVATE
-    tagimg_config
-    tagimg_job
-)
-
 add_library(tagimg_http STATIC
     src/http/api_service.cpp
     src/http/image_stream.cpp
@@ -302,40 +240,9 @@ target_link_libraries(tagimg_server PRIVATE
     tagimg_config
 )
 
-add_executable(tagimg_vips_smoke
-    tools/vips_smoke.cpp
-)
-target_link_libraries(tagimg_vips_smoke PRIVATE
-    tagimg_image
-)
-
-add_executable(tagimg_animated_avif_smoke
-    tools/animated_avif_smoke.cpp
-)
-target_link_libraries(tagimg_animated_avif_smoke PRIVATE
-    tagimg_image
-)
-
-add_executable(tagimg_cache_smoke
-    tools/cache_smoke.cpp
-)
-target_link_libraries(tagimg_cache_smoke PRIVATE
-    tagimg_cache
-    tagimg_config
-)
-
-add_executable(tagimg_http_upload_smoke
-    tools/http_upload_smoke.cpp
-)
-target_link_libraries(tagimg_http_upload_smoke PRIVATE
-    tagimg_io
-)
-
-add_executable(tagimg_queued_body_reader_smoke
-    tools/queued_body_reader_smoke.cpp
-)
-target_link_libraries(tagimg_queued_body_reader_smoke PRIVATE
-    tagimg_drogon_io
-)
+include(CTest)
+if(BUILD_TESTING)
+    add_subdirectory(tests)
+endif()
 
 message(STATUS "tagimg: C++ dependencies resolved")
