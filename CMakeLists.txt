@@ -146,7 +146,7 @@ target_link_libraries(tagimg_db PUBLIC
 )
 
 add_library(tagimg_io STATIC
-    src/io/byte_stream.cpp
+    src/io/http_download_reader.cpp
     src/io/http_upload.cpp
 )
 target_include_directories(tagimg_io PUBLIC

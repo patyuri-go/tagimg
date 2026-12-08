@@ -3,7 +3,8 @@
 #include <string>
 #include <vector>
 
-#include "job/job.hpp"
+#include "job/job_services.hpp"
+#include "job/job_types.hpp"
 
 namespace tagimg {
 

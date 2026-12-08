@@ -20,7 +20,7 @@
 #include "common/uuid.hpp"
 #include "common/validation.hpp"
 #include "http/json_helpers.hpp"
-#include "job/job.hpp"
+#include "job/job_types.hpp"
 #include "job/service_runtime.hpp"
 
 namespace tagimg {

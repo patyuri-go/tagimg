@@ -1,4 +1,5 @@
 #include "ai/clip_embedder.hpp"
+#include "ai/ai_limits.hpp"
 
 #include <algorithm>
 #include <array>
@@ -46,7 +47,7 @@ bool parse_embedding(const nlohmann::json &node, Embedding &output) {
   if (!node.is_array()) {
     return false;
   }
-  if (node.size() != ClipEmbedder::kEmbeddingDim) {
+  if (node.size() != kClipEmbeddingDim) {
     return false;
   }
 
@@ -114,7 +115,7 @@ EmbedderResult parse_embed_response(int status, std::string_view body) {
 
     const auto dim = root.find("dim");
     if (dim != root.end() && dim->is_number() &&
-        dim->get<std::size_t>() != ClipEmbedder::kEmbeddingDim) {
+        dim->get<std::size_t>() != kClipEmbeddingDim) {
       return EmbedderResult::err(EmbedderError::DimensionMismatch);
     }
 
@@ -124,10 +125,10 @@ EmbedderResult parse_embed_response(int status, std::string_view body) {
     }
     if (!parse_embedding(*values, embedding)) {
       // 长度不对单独区分，便于排查模型/接口不匹配。
-      return EmbedderResult::err(
-          values->is_array() && values->size() != ClipEmbedder::kEmbeddingDim
-              ? EmbedderError::DimensionMismatch
-              : EmbedderError::InvalidResponse);
+      return EmbedderResult::err(values->is_array() &&
+                                         values->size() != kClipEmbeddingDim
+                                     ? EmbedderError::DimensionMismatch
+                                     : EmbedderError::InvalidResponse);
     }
   } catch (const nlohmann::json::exception &) {
     return EmbedderResult::err(EmbedderError::InvalidResponse);
@@ -202,7 +203,7 @@ EmbedderResult ClipEmbedder::embed_file(const std::filesystem::path &path) const
   if (error) {
     return EmbedderResult::err(EmbedderError::FileReadError);
   }
-  if (size > kMaxImageBytes) {
+  if (size > kMaxAiImageBytes) {
     return EmbedderResult::err(EmbedderError::ImageTooLarge);
   }
   if (size == 0) {
@@ -228,7 +229,7 @@ ClipEmbedder::embed_bytes(std::span<const std::byte> bytes) const {
   if (bytes.empty()) {
     return EmbedderResult::err(EmbedderError::InvalidImage);
   }
-  if (bytes.size() > kMaxImageBytes) {
+  if (bytes.size() > kMaxAiImageBytes) {
     return EmbedderResult::err(EmbedderError::ImageTooLarge);
   }
   if (!client_) {
@@ -260,7 +261,7 @@ ClipEmbedder::embed_bytes(std::span<const std::byte> bytes) const {
 
 EmbedderResult ClipEmbedder::embed_stream(io::IByteReader &reader,
                                           std::size_t total_bytes) const {
-  if (total_bytes > kMaxImageBytes) {
+  if (total_bytes > kMaxAiImageBytes) {
     return EmbedderResult::err(EmbedderError::ImageTooLarge);
   }
   if (!ensure_uploader()) {
@@ -300,7 +301,7 @@ bool ClipEmbedder::ensure_uploader() const {
 
 TextEmbedderResult
 ClipEmbedder::embed_texts(const std::vector<std::string> &texts) const {
-  if (texts.empty() || texts.size() > kMaxTextsPerRequest) {
+  if (texts.empty() || texts.size() > kClipMaxTextsPerRequest) {
     return TextEmbedderResult::err(EmbedderError::InvalidText);
   }
   if (!client_) {
@@ -360,10 +361,10 @@ ClipEmbedder::embed_texts(const std::vector<std::string> &texts) const {
     for (const auto &node : *list) {
       Embedding embedding;
       if (!parse_embedding(node, embedding)) {
-        return TextEmbedderResult::err(
-            node.is_array() && node.size() != kEmbeddingDim
-                ? EmbedderError::DimensionMismatch
-                : EmbedderError::InvalidResponse);
+        return TextEmbedderResult::err(node.is_array() &&
+                                               node.size() != kClipEmbeddingDim
+                                           ? EmbedderError::DimensionMismatch
+                                           : EmbedderError::InvalidResponse);
       }
       embeddings.push_back(std::move(embedding));
     }

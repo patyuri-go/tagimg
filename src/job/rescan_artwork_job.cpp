@@ -59,7 +59,7 @@ StepResult RescanArtworkJob::step(JobContext &context, const JobRun &run) {
     return StepResult::Done;
   }
 
-  const TagimgRepository &repository = context.tagimg_repository.get();
+  const IArtworkReader &repository = context.artwork_reader.get();
 
   auto artwork = repository.find_artwork(request_.artwork_id);
   if (!artwork) {
@@ -84,7 +84,7 @@ StepResult RescanArtworkJob::step(JobContext &context, const JobRun &run) {
 
   // 任何一张失败都没有写库的必要：旧向量与旧标签保持原样。
   for (const std::string &image_id : image_ids) {
-    auto entity_id = repository.find_image_entity_id(image_id);
+    auto entity_id = context.image_lookup.get().find_image_entity_id(image_id);
     if (!entity_id) {
       outcome_ =
           Result<JobOutcome, JobError>::err(map_lookup_error(entity_id.error()));
@@ -137,7 +137,8 @@ StepResult RescanArtworkJob::step(JobContext &context, const JobRun &run) {
 
   std::size_t added_tag_count = 0;
   {
-    auto opened = repository.begin_artwork_update(request_.artwork_id);
+    auto opened =
+        context.artwork_rescan.get().begin_rescan(request_.artwork_id);
     if (!opened) {
       outcome_ =
           Result<JobOutcome, JobError>::err(map_write_error(opened.error()));
@@ -147,7 +148,8 @@ StepResult RescanArtworkJob::step(JobContext &context, const JobRun &run) {
       outcome_ = Result<JobOutcome, JobError>::err(JobError::EntityNotFound);
       return StepResult::Done;
     }
-    ArtworkUpdateTransaction &txn = **opened;
+    const auto &transaction = **opened;
+    IRescanTransaction &txn = *transaction;
 
     // upsert 语义就是替换，不需要先删除旧向量。
     const auto replaced = txn.replace_embeddings(embeddings);

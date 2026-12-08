@@ -3,7 +3,8 @@
 #include <optional>
 #include <string>
 
-#include "job/job.hpp"
+#include "job/job_interface.hpp"
+#include "job/job_types.hpp"
 
 namespace tagimg {
 

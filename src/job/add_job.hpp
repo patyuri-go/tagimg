@@ -4,7 +4,8 @@
 #include <vector>
 
 #include "job/ai_preflight.hpp"
-#include "job/job.hpp"
+#include "job/job_interface.hpp"
+#include "job/job_types.hpp"
 
 namespace tagimg {
 

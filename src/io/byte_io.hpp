@@ -22,6 +22,7 @@ enum class ByteIoError {
   Disconnected,    // 对端连接已断开
   Aborted,         // 被 abort() 打断
   Closed,          // 底层资源已关闭/失效，无法继续
+  TooLarge,        // 内容超过调用方设定的上限
 };
 
 [[nodiscard]] inline constexpr std::string_view
@@ -37,6 +38,8 @@ to_string(ByteIoError error) noexcept {
     return "Aborted";
   case ByteIoError::Closed:
     return "Closed";
+  case ByteIoError::TooLarge:
+    return "TooLarge";
   }
   return "Unknown";
 }

@@ -1,4 +1,5 @@
 #include "ai/tagger.hpp"
+#include "ai/ai_limits.hpp"
 
 #include <algorithm>
 #include <array>
@@ -150,7 +151,7 @@ TaggerResult WdTagger::tag_file(const std::filesystem::path &path) const {
   if (error) {
     return TaggerResult::err(TaggerError::FileReadError);
   }
-  if (size > kMaxImageBytes) {
+  if (size > kMaxAiImageBytes) {
     return TaggerResult::err(TaggerError::ImageTooLarge);
   }
   if (size == 0) {
@@ -175,7 +176,7 @@ TaggerResult WdTagger::tag_bytes(std::span<const std::byte> bytes) const {
   if (bytes.empty()) {
     return TaggerResult::err(TaggerError::InvalidImage);
   }
-  if (bytes.size() > kMaxImageBytes) {
+  if (bytes.size() > kMaxAiImageBytes) {
     return TaggerResult::err(TaggerError::ImageTooLarge);
   }
   if (!client_) {
@@ -221,7 +222,7 @@ TaggerResult WdTagger::tag_bytes(std::span<const std::byte> bytes) const {
 
 TaggerResult WdTagger::tag_stream(io::IByteReader &reader,
                                   std::size_t total_bytes) const {
-  if (total_bytes > kMaxImageBytes) {
+  if (total_bytes > kMaxAiImageBytes) {
     return TaggerResult::err(TaggerError::ImageTooLarge);
   }
   if (!ensure_uploader()) {

@@ -10,8 +10,9 @@
 
 #include "common/config.hpp"
 #include "common/storage.hpp"
-#include "db/tagimg_repository.hpp"
+#include "db/tagimg_repository_interface.hpp"
 #include "image/image_processor.hpp"
+#include "io/download_reader.hpp"
 
 namespace tagimg {
 
@@ -44,7 +45,8 @@ struct ImageStreamOptions {
 // 只能断开连接（chunked 响应的固有限制）。
 class ImageStreamer {
 public:
-  ImageStreamer(std::shared_ptr<const TagimgRepository> images,
+  ImageStreamer(std::shared_ptr<const IImageLookup> images,
+                std::shared_ptr<const io::IDownloadReaderFactory> downloader,
                 StorageConfig storage,
                 ImageStreamMode mode = ImageStreamMode::Proxy,
                 ImageProcessingConfig processing = {},

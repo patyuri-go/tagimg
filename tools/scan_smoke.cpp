@@ -16,6 +16,7 @@
 #include "cache/image_cache_store.hpp"
 #include "common/config.hpp"
 #include "db/tagimg_repository.hpp"
+#include "io/http_download_reader.hpp"
 #include "job/add_job.hpp"
 #include "job/job.hpp"
 #include "job/scan_job.hpp"
@@ -155,12 +156,38 @@ int main(int argc, char **argv) {
     return 2;
   }
 
-  tagimg::WdTagger tagger(endpoint, config->ai.wd14_threshold);
-  tagimg::ClipEmbedder embedder(endpoint);
-  tagimg::AiHealthClient ai_health(endpoint);
-  tagimg::JobContext context{
-      config->storage,    std::cref(**tagimg_repository), std::ref(tagger),
-      std::ref(embedder), std::cref(ai_health),           image_cache};
+  auto tagimg_repository_shared =
+      std::shared_ptr<const tagimg::TagimgRepository>(
+          std::move(*tagimg_repository));
+
+  auto tagger =
+      std::make_shared<tagimg::WdTagger>(endpoint, config->ai.wd14_threshold);
+  auto embedder = std::make_shared<tagimg::ClipEmbedder>(endpoint);
+  auto ai_health = std::make_shared<tagimg::AiHealthClient>(endpoint);
+  auto downloader = std::shared_ptr<const tagimg::io::IDownloadReaderFactory>(
+      tagimg::io::make_http_download_reader_factory());
+
+  tagimg::JobServices services;
+  services.image_lookup = tagimg_repository_shared;
+  services.artwork_writer = tagimg_repository_shared;
+  services.artwork_reader = tagimg_repository_shared;
+  services.artwork_rescan = tagimg_repository_shared;
+  services.tagger = tagger;
+  services.embedder = embedder;
+  services.ai_health = ai_health;
+  services.downloader = downloader;
+  services.image_cache = image_cache;
+
+  tagimg::JobContext context{config->storage,
+                             std::cref(*services.image_lookup),
+                             std::cref(*services.artwork_writer),
+                             std::cref(*services.artwork_reader),
+                             std::cref(*services.artwork_rescan),
+                             std::cref(*services.tagger),
+                             std::cref(*services.embedder),
+                             std::cref(*services.ai_health),
+                             std::cref(*services.downloader),
+                             services.image_cache};
 
   nlohmann::json output;
   bool failed = false;

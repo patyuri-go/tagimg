@@ -9,11 +9,12 @@
 #include <utility>
 #include <vector>
 
+#include "ai/ai_limits.hpp"
 #include "cache/image_cache_keys.hpp"
 #include "cache/image_cache_store.hpp"
 #include "common/uuid.hpp"
 #include "image/image_metadata.hpp"
-#include "io/byte_stream.hpp"
+#include "io/download_reader.hpp"
 #include "job/ai_preflight.hpp"
 
 namespace tagimg {
@@ -21,16 +22,30 @@ namespace {
 
 constexpr std::size_t kReadBufferSize = 64 * 1024;
 
-JobError map_stream_error(ByteStreamError error) {
+JobError map_download_error(io::DownloadError error) {
   switch (error) {
-  case ByteStreamError::TooLarge:
+  case io::DownloadError::TooLarge:
     return JobError::ImageTooLarge;
-  case ByteStreamError::InvalidUrl:
-  case ByteStreamError::ConnectFailed:
-  case ByteStreamError::Timeout:
-  case ByteStreamError::HttpError:
-  case ByteStreamError::TransferFailed:
-  case ByteStreamError::ReadFailed:
+  case io::DownloadError::InvalidUrl:
+  case io::DownloadError::ConnectFailed:
+  case io::DownloadError::Timeout:
+  case io::DownloadError::HttpError:
+  case io::DownloadError::TransferFailed:
+  case io::DownloadError::ReadFailed:
+    return JobError::DownloadFailed;
+  }
+  return JobError::DownloadFailed;
+}
+
+JobError map_byte_io_error(io::ByteIoError error) {
+  switch (error) {
+  case io::ByteIoError::TooLarge:
+    return JobError::ImageTooLarge;
+  case io::ByteIoError::InvalidArgument:
+  case io::ByteIoError::Io:
+  case io::ByteIoError::Disconnected:
+  case io::ByteIoError::Aborted:
+  case io::ByteIoError::Closed:
     return JobError::DownloadFailed;
   }
   return JobError::DownloadFailed;
@@ -157,7 +172,7 @@ Result<ScanResult, JobError> ScanJob::scan(JobContext &context,
   // 在下载和推理之前判断实体是否已经入库，避免重复扫描。
   if (check_duplicate) {
     auto exists =
-        context.tagimg_repository.get().image_exists_by_entity_id(entity_id_);
+        context.image_lookup.get().image_exists_by_entity_id(entity_id_);
     if (!exists) {
       return map_tagimg_lookup_error(exists.error());
     }
@@ -179,26 +194,26 @@ Result<ScanResult, JobError>
 ScanJob::scan_content(JobContext &context) {
   const std::string url = entity_content_url(context.storage, entity_id_);
 
-  ByteStreamOptions options;
-  options.max_bytes = WdTagger::kMaxImageBytes;
+  io::DownloadOptions options;
+  options.max_bytes = kMaxAiImageBytes;
 
-  auto stream = HttpByteStream::open(url, options);
+  auto stream = context.downloader.get().open(url, options);
   if (!stream) {
-    return map_stream_error(stream.error());
+    return map_download_error(stream.error());
   }
 
   // 拿到响应头后才能判断长度。
   const auto started = (*stream)->wait_started();
   if (!started) {
-    if (started.error() == ByteStreamError::HttpError &&
+    if (started.error() == io::DownloadError::HttpError &&
         (*stream)->http_status() == 404) {
       return JobError::EntityNotFound;
     }
-    return map_stream_error(started.error());
+    return map_download_error(started.error());
   }
 
   const auto content_length = (*stream)->content_length();
-  if (content_length && *content_length > WdTagger::kMaxImageBytes) {
+  if (content_length && *content_length > kMaxAiImageBytes) {
     return JobError::ImageTooLarge;
   }
 
@@ -275,7 +290,7 @@ ScanJob::scan_content(JobContext &context) {
     while (true) {
       auto chunk = (*stream)->read(buffer);
       if (!chunk) {
-        return map_stream_error(chunk.error());
+        return map_byte_io_error(chunk.error());
       }
       if (*chunk == 0) {
         break;

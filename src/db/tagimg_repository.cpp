@@ -2995,7 +2995,9 @@ ArtworkUpdateTransaction::ArtworkUpdateTransaction(
 ArtworkUpdateTransaction::~ArtworkUpdateTransaction() = default;
 
 ArtworkUpdateTransaction::ArtworkUpdateTransaction(
-    ArtworkUpdateTransaction &&) noexcept = default;
+    ArtworkUpdateTransaction &&other) noexcept
+    : impl_(std::move(other.impl_)) {
+}
 
 Result<void, TagimgRepositoryError>
 ArtworkUpdateTransaction::set_title(std::string title) {
@@ -3340,6 +3342,20 @@ TagimgRepository::begin_artwork_update(const std::string &artwork_id) const {
   } catch (const std::exception &) {
     return TagimgRepositoryError::QueryFailed;
   }
+}
+
+Result<std::optional<std::unique_ptr<IRescanTransaction>>,
+       TagimgRepositoryError>
+TagimgRepository::begin_rescan(const std::string &artwork_id) const {
+  auto opened = begin_artwork_update(artwork_id);
+  if (!opened) {
+    return opened.error();
+  }
+  if (!*opened) {
+    return std::optional<std::unique_ptr<IRescanTransaction>>{};
+  }
+  return std::optional<std::unique_ptr<IRescanTransaction>>{
+      std::make_unique<ArtworkUpdateTransaction>(std::move(**opened))};
 }
 
 Result<OrphanImageResult, TagimgRepositoryError>

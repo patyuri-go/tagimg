@@ -5,7 +5,9 @@
 #include <memory>
 
 #include "common/storage.hpp"
-#include "job/job.hpp"
+#include "job/job_interface.hpp"
+#include "job/job_services.hpp"
+#include "job/job_types.hpp"
 
 namespace tagimg {
 
@@ -18,12 +20,7 @@ class ImageCacheStore;
 // on_done 回调交给调用方。任务终态不保存，也不提供任何查询接口。
 class ServiceRuntime {
 public:
-  ServiceRuntime(StorageConfig storage,
-                 std::shared_ptr<const TagimgRepository> tagimg_repository,
-                 std::shared_ptr<WdTagger> tagger,
-                 std::shared_ptr<ClipEmbedder> embedder,
-                 const AiHealthClient &ai_health,
-                 std::shared_ptr<ImageCacheStore> image_cache = {},
+  ServiceRuntime(StorageConfig storage, JobServices services,
                  ImageProcessingConfig image_processing = {});
 
   ~ServiceRuntime();

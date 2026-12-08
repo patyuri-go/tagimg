@@ -75,7 +75,7 @@ StepResult AddJob::step(JobContext &context, const JobRun &run) {
   }
 
   if (image_request_) {
-    const TagimgRepository &repository = context.tagimg_repository.get();
+    const IImageLookup &repository = context.image_lookup.get();
     for (const std::string &image_id : image_request_->image_ids) {
       auto entity_id = repository.find_image_entity_id(image_id);
       if (!entity_id) {
@@ -175,7 +175,7 @@ void AddJob::finish(JobContext &context) {
     input.embeddings = std::move(embeddings);
     input.metadata = std::move(metadata);
     input.rescan = image_request_->rescan;
-    saved = context.tagimg_repository.get().save_artwork_from_images(input);
+    saved = context.artwork_writer.get().save_artwork_from_images(input);
   } else {
     ArtworkInput input;
     input.title = request_.title;
@@ -187,7 +187,7 @@ void AddJob::finish(JobContext &context) {
     input.scanned_tags = std::move(scanned_tags);
     input.embeddings = std::move(embeddings);
     input.metadata = std::move(metadata);
-    saved = context.tagimg_repository.get().save_artwork(input);
+    saved = context.artwork_writer.get().save_artwork(input);
   }
 
   if (!saved) {

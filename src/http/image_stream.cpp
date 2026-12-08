@@ -16,6 +16,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -27,6 +28,7 @@
 #include <trantor/net/EventLoop.h>
 #include <vips/vips.h>
 
+#include "ai/ai_limits.hpp"
 #include "cache/image_cache_keys.hpp"
 #include "cache/image_cache_store.hpp"
 #include "common/uuid.hpp"
@@ -34,7 +36,7 @@
 #include "http/request_context.hpp"
 #include "image/animated_avif.hpp"
 #include "io/byte_io.hpp"
-#include "io/byte_stream.hpp"
+#include "io/download_reader.hpp"
 
 namespace tagimg {
 namespace {
@@ -43,8 +45,6 @@ using Clock = std::chrono::steady_clock;
 
 // 每次从字节流读取并发送的块大小。
 constexpr std::size_t kChunkBytes = 64u * 1024u;
-// 与 ByteStreamOptions 的默认上限保持一致。
-constexpr std::size_t kMaxImageBytes = 50u * 1024u * 1024u;
 // 响应对象迟迟没有开始发送（例如客户端在响应前断开）时释放已打开的流。
 constexpr double kStartTimeoutSeconds = 30.0;
 constexpr auto kShutdownTimeout = std::chrono::seconds(2);
@@ -373,7 +373,7 @@ private:
 };
 
 struct SourceContext {
-  std::shared_ptr<HttpByteStream> stream;
+  std::shared_ptr<io::IDownloadReader> stream;
   std::shared_ptr<RequestContext> request;
   std::shared_ptr<SourceCacheState> cache;
   bool failed = false;
@@ -535,7 +535,7 @@ struct ImageStreamer::Impl : std::enable_shared_from_this<ImageStreamer::Impl> {
   struct StreamSession {
     std::string image_id;
     std::shared_ptr<RequestContext> context;
-    std::shared_ptr<HttpByteStream> stream;
+    std::shared_ptr<io::IDownloadReader> stream;
     VipsImagePtr image;
     VipsSourcePtr source;
     // 正在读取的缓存条目；pump 结束前一直持有，防止被淘汰。
@@ -567,14 +567,16 @@ struct ImageStreamer::Impl : std::enable_shared_from_this<ImageStreamer::Impl> {
     TimedOut,
   };
 
-  Impl(std::shared_ptr<const TagimgRepository> image_repository,
+  Impl(std::shared_ptr<const IImageLookup> image_repository,
+       std::shared_ptr<const io::IDownloadReaderFactory> downloader_value,
        StorageConfig storage_config, ImageStreamMode stream_mode,
        ImageProcessingConfig processing_config,
        std::shared_ptr<ConnectionRegistry> registry_value,
        std::shared_ptr<ImageCacheStore> cache_value)
-      : images(std::move(image_repository)), storage(std::move(storage_config)),
-        mode(stream_mode), processing(processing_config),
-        registry(std::move(registry_value)),
+      : images(std::move(image_repository)),
+        downloader(std::move(downloader_value)),
+        storage(std::move(storage_config)), mode(stream_mode),
+        processing(processing_config), registry(std::move(registry_value)),
         image_cache(std::move(cache_value)) {
     const std::uint32_t count =
         processing.max_concurrency == 0 ? 1 : processing.max_concurrency;
@@ -589,7 +591,8 @@ struct ImageStreamer::Impl : std::enable_shared_from_this<ImageStreamer::Impl> {
     shutdown();
   }
 
-  std::shared_ptr<const TagimgRepository> images;
+  std::shared_ptr<const IImageLookup> images;
+  std::shared_ptr<const io::IDownloadReaderFactory> downloader;
   StorageConfig storage;
   ImageStreamMode mode = ImageStreamMode::Proxy;
   ImageProcessingConfig processing;
@@ -736,8 +739,8 @@ struct ImageStreamer::Impl : std::enable_shared_from_this<ImageStreamer::Impl> {
     drogon::app().getLoop()->runInLoop(std::move(task));
   }
 
-  std::shared_ptr<HttpByteStream> session_stream(
-      const std::shared_ptr<StreamSession> &session) {
+  std::shared_ptr<io::IDownloadReader>
+  session_stream(const std::shared_ptr<StreamSession> &session) {
     std::lock_guard lock(mutex);
     return session->stream;
   }
@@ -893,7 +896,7 @@ void ImageStreamer::Impl::handle(
         if (reason != CancelReason::ClientClosed ||
             !session->source_cache_active.load(std::memory_order_relaxed)) {
           if (auto source = impl->session_stream(session)) {
-            source->cancel();
+            source->abort();
           }
         }
         if (auto image = impl->session_image(session)) {
@@ -1153,12 +1156,12 @@ void ImageStreamer::Impl::resolve(
     }
   }
 
-  auto opened = HttpByteStream::open(url);
+  auto opened = downloader->open(url);
   if (stop_if_cancelled()) {
     return;
   }
   if (!opened) {
-    const bool too_large = opened.error() == ByteStreamError::TooLarge;
+    const bool too_large = opened.error() == io::DownloadError::TooLarge;
     fail(session, options,
          too_large ? drogon::k413RequestEntityTooLarge
                    : drogon::k503ServiceUnavailable,
@@ -1170,7 +1173,7 @@ void ImageStreamer::Impl::resolve(
   }
 
   // 先登记到 session，取消回调才能中断 open()/wait_started() 期间的阻塞。
-  auto source = std::shared_ptr<HttpByteStream>(std::move(*opened));
+  auto source = std::shared_ptr<io::IDownloadReader>(std::move(*opened));
   {
     std::lock_guard lock(mutex);
     session->stream = source;
@@ -1182,7 +1185,7 @@ void ImageStreamer::Impl::resolve(
     return;
   }
   if (!started) {
-    if (started.error() == ByteStreamError::TooLarge) {
+    if (started.error() == io::DownloadError::TooLarge) {
       fail(session, options, drogon::k413RequestEntityTooLarge,
            "IMAGE_TOO_LARGE", "image exceeds the size limit", false, callback);
       return;
@@ -1200,7 +1203,7 @@ void ImageStreamer::Impl::resolve(
 
   const std::string mime_type = media_type(source->content_type());
   const auto content_length = source->content_length();
-  if (content_length && *content_length > kMaxImageBytes) {
+  if (content_length && *content_length > kMaxAiImageBytes) {
     fail(session, options, drogon::k413RequestEntityTooLarge, "IMAGE_TOO_LARGE",
          "image exceeds the size limit", false, callback);
     return;
@@ -1427,21 +1430,21 @@ ImageStreamer::Impl::ProcessResult ImageStreamer::Impl::process_temp(
   }
 
   reset_session_image(session);
-  std::shared_ptr<HttpByteStream> old = session_stream(session);
+  std::shared_ptr<io::IDownloadReader> old = session_stream(session);
   {
     std::lock_guard lock(mutex);
     session->stream.reset();
   }
   if (old) {
-    old->cancel();
+    old->abort();
   }
 
-  auto opened = HttpByteStream::open(url);
+  auto opened = downloader->open(url);
   if (!opened) {
     return ProcessResult::Retry;
   }
   // 提前登记，取消回调可以中断 wait_started() 的阻塞。
-  auto source = std::shared_ptr<HttpByteStream>(std::move(*opened));
+  auto source = std::shared_ptr<io::IDownloadReader>(std::move(*opened));
   {
     std::lock_guard lock(mutex);
     session->stream = source;
@@ -1458,7 +1461,7 @@ ImageStreamer::Impl::ProcessResult ImageStreamer::Impl::process_temp(
       std::lock_guard lock(mutex);
       session->stream.reset();
     }
-    source->cancel();
+    source->abort();
     fail(session, options, drogon::k500InternalServerError,
          "IMAGE_PROCESSING_FAILED", "image cache is not configured", false,
          callback);
@@ -1473,7 +1476,7 @@ ImageStreamer::Impl::ProcessResult ImageStreamer::Impl::process_temp(
       std::lock_guard lock(mutex);
       session->stream.reset();
     }
-    source->cancel();
+    source->abort();
     fail(session, options, drogon::k500InternalServerError,
          "IMAGE_PROCESSING_FAILED", "could not create temp cache object", false,
          callback);
@@ -1486,7 +1489,7 @@ ImageStreamer::Impl::ProcessResult ImageStreamer::Impl::process_temp(
       std::lock_guard lock(mutex);
       session->stream.reset();
     }
-    source->cancel();
+    source->abort();
     fail(session, options, drogon::k500InternalServerError,
          "IMAGE_PROCESSING_FAILED", "could not open temp cache writer", false,
          callback);
@@ -1502,7 +1505,7 @@ ImageStreamer::Impl::ProcessResult ImageStreamer::Impl::process_temp(
         std::lock_guard lock(mutex);
         session->stream.reset();
       }
-      source->cancel();
+      source->abort();
       return ProcessResult::TimedOut;
     }
     if (Clock::now() >= deadline) {
@@ -1512,7 +1515,7 @@ ImageStreamer::Impl::ProcessResult ImageStreamer::Impl::process_temp(
         std::lock_guard lock(mutex);
         session->stream.reset();
       }
-      source->cancel();
+      source->abort();
       return ProcessResult::TimedOut;
     }
     const auto read = source->read(buffer);
@@ -1521,7 +1524,7 @@ ImageStreamer::Impl::ProcessResult ImageStreamer::Impl::process_temp(
         std::lock_guard lock(mutex);
         session->stream.reset();
       }
-      source->cancel();
+      source->abort();
       return ProcessResult::Retry;
     }
     if (*read == 0) {
@@ -1534,7 +1537,7 @@ ImageStreamer::Impl::ProcessResult ImageStreamer::Impl::process_temp(
         std::lock_guard lock(mutex);
         session->stream.reset();
       }
-      source->cancel();
+      source->abort();
       fail(session, options, drogon::k500InternalServerError,
            "IMAGE_PROCESSING_FAILED", "could not write temp cache", false,
            callback);
@@ -1547,7 +1550,7 @@ ImageStreamer::Impl::ProcessResult ImageStreamer::Impl::process_temp(
       std::lock_guard lock(mutex);
       session->stream.reset();
     }
-    source->cancel();
+    source->abort();
     return ProcessResult::Retry;
   }
   if (!writer->finish()) {
@@ -1555,7 +1558,7 @@ ImageStreamer::Impl::ProcessResult ImageStreamer::Impl::process_temp(
       std::lock_guard lock(mutex);
       session->stream.reset();
     }
-    source->cancel();
+    source->abort();
     fail(session, options, drogon::k500InternalServerError,
          "IMAGE_PROCESSING_FAILED", "could not finish temp cache", false,
          callback);
@@ -2256,7 +2259,7 @@ void ImageStreamer::Impl::finish(
   // 在锁内只做指针搬移，锁外再析构，避免持队列锁执行文件关闭/vips 回收。
   VipsImagePtr image;
   VipsSourcePtr source;
-  std::shared_ptr<HttpByteStream> stream;
+  std::shared_ptr<io::IDownloadReader> stream;
   {
     std::lock_guard lock(mutex);
     if (session->encode_slot) {
@@ -2327,14 +2330,20 @@ void ImageStreamer::Impl::shutdown() {
   }
 }
 
-ImageStreamer::ImageStreamer(std::shared_ptr<const TagimgRepository> images,
-                             StorageConfig storage, ImageStreamMode mode,
-                             ImageProcessingConfig processing,
-                             std::shared_ptr<ConnectionRegistry> registry,
-                             std::shared_ptr<ImageCacheStore> image_cache)
-    : impl_(std::make_shared<Impl>(std::move(images), std::move(storage), mode,
-                                   processing, std::move(registry),
-                                   std::move(image_cache))) {
+ImageStreamer::ImageStreamer(
+    std::shared_ptr<const IImageLookup> images,
+    std::shared_ptr<const io::IDownloadReaderFactory> downloader,
+    StorageConfig storage, ImageStreamMode mode,
+    ImageProcessingConfig processing,
+    std::shared_ptr<ConnectionRegistry> registry,
+    std::shared_ptr<ImageCacheStore> image_cache) {
+  if (!images || !downloader) {
+    throw std::invalid_argument(
+        "ImageStreamer image lookup and downloader must not be null");
+  }
+  impl_ = std::make_shared<Impl>(std::move(images), std::move(downloader),
+                                 std::move(storage), mode, processing,
+                                 std::move(registry), std::move(image_cache));
 }
 
 ImageStreamer::~ImageStreamer() {

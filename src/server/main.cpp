@@ -21,6 +21,7 @@
 #include "http/image_stream.hpp"
 #include "http/request_context.hpp"
 #include "image/image_processor.hpp"
+#include "io/http_download_reader.hpp"
 #include "job/service_runtime.hpp"
 
 namespace {
@@ -172,9 +173,9 @@ int main() {
 
   // 远程模式下这次探测失败只打印警告，服务照常启动；具体任务会在
   // 下载前再做一次预检并返回 AI_UNAVAILABLE。
-  const tagimg::AiHealthClient ai_health(
+  const auto ai_health = std::make_shared<tagimg::AiHealthClient>(
       endpoint, std::chrono::milliseconds(config->ai.health_timeout_ms));
-  const auto health = ai_health.check();
+  const auto health = ai_health->check();
   if (health && health->ready()) {
     std::cout << "ai models ready" << std::endl;
   } else if (health) {
@@ -240,15 +241,27 @@ int main() {
   }
 
   // 图片流管理器要活到 Drogon 停止之后，因此声明在 service 之前。
+  auto downloader = std::shared_ptr<const tagimg::io::IDownloadReaderFactory>(
+      tagimg::io::make_http_download_reader_factory());
   auto connection_registry = std::make_shared<tagimg::ConnectionRegistry>();
   auto image_streamer = std::make_shared<tagimg::ImageStreamer>(
-      tagimg_repository_shared, config->storage, config->http.image_mode,
-      image_processing, connection_registry, image_cache);
+      tagimg_repository_shared, downloader, config->storage,
+      config->http.image_mode, image_processing, connection_registry,
+      image_cache);
 
   // 扫描任务由 REST 与 GraphQL 共用同一个服务实例。
+  tagimg::JobServices services;
+  services.image_lookup = tagimg_repository_shared;
+  services.artwork_writer = tagimg_repository_shared;
+  services.artwork_reader = tagimg_repository_shared;
+  services.artwork_rescan = tagimg_repository_shared;
+  services.tagger = tagger;
+  services.embedder = embedder;
+  services.ai_health = ai_health;
+  services.downloader = downloader;
+  services.image_cache = image_cache;
   auto runtime = std::make_shared<tagimg::ServiceRuntime>(
-      config->storage, tagimg_repository_shared, tagger, embedder, ai_health,
-      image_cache, image_processing);
+      config->storage, std::move(services), image_processing);
 
   auto service = std::make_shared<tagimg::ApiService>(runtime);
   auto graphql_service = std::make_shared<tagimg::GraphQLService>(
