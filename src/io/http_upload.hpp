@@ -62,6 +62,11 @@ struct HttpUploadResult {
   std::string body;
 };
 
+enum class HttpMethod {
+  Post,
+  Put,
+};
+
 // 流式 HTTP 上传。把 reader 的内容作为请求体发送，再从响应读回结果。
 //
 // 接口做成虚函数是为了让测试注入假实现；真正的 HTTP 传输由
@@ -78,10 +83,28 @@ public:
   // url 必须带 http:// 或 https:// 前缀。reader 的读取发生在调用线程，
   // 因此调用方需要自行保证它的线程安全；total_bytes 用于设置
   // Content-Length（0 表示未知，改用 chunked）。
+  //
+  // request() 对每个 HTTP 状态返回结果；调用方负责把非 2xx 映射成错误。
   [[nodiscard]] virtual Result<HttpUploadResult, HttpUploadError>
+  request(HttpMethod method, std::string_view url,
+          std::span<const std::string> headers, IByteReader &reader,
+          std::size_t total_bytes, const HttpUploadOptions &options) = 0;
+
+  // 兼容现有 AI 上传语义：POST，非 2xx 折叠为 HttpError。
+  [[nodiscard]] Result<HttpUploadResult, HttpUploadError>
   upload(std::string_view url, std::span<const std::string> headers,
          IByteReader &reader, std::size_t total_bytes,
-         const HttpUploadOptions &options) = 0;
+         const HttpUploadOptions &options) {
+    auto result = request(HttpMethod::Post, url, headers, reader, total_bytes,
+                          options);
+    if (!result) {
+      return result.error();
+    }
+    if (result->http_status < 200 || result->http_status >= 300) {
+      return HttpUploadError::HttpError;
+    }
+    return result;
+  }
 
 protected:
   IHttpUploader() = default;

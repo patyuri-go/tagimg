@@ -1,6 +1,9 @@
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <string>
 
 #include "common/result.hpp"
 #include "domain/types.hpp"
@@ -24,9 +27,14 @@ enum class StorageWriteError {
   Internal,
 };
 
-// 存储写入配置。由上层从 JSON 解析成该强类型对象后注入工厂；
-// 具体字段在实现阶段补充。
+// 存储写入配置。由上层从 JSON 解析成该强类型对象后注入工厂。
 struct StorageWriterConfig {
+  std::string base_url;
+  std::string storage_id;
+  std::uint32_t connect_timeout_seconds = 10;
+  std::uint32_t total_timeout_seconds = 300;
+  std::size_t max_upload_bytes = 32 * 1024 * 1024;
+  std::size_t max_response_bytes = 8 * 1024 * 1024;
 };
 
 // 一次存储写入会话，对应后端的一次上传任务和一个 entity_id。

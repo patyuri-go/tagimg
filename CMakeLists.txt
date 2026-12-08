@@ -110,6 +110,19 @@ target_link_libraries(tagimg_io PUBLIC
     CURL::libcurl
 )
 
+add_library(tagimg_storage STATIC
+    src/storage/storage_writer.cpp
+)
+target_include_directories(tagimg_storage PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(tagimg_storage PUBLIC
+    tagimg_io
+    tagimg_common
+    nlohmann_json::nlohmann_json
+    Threads::Threads
+)
+
 # Drogon 请求体「推改拉」适配器：依赖 Drogon 的流式读取 API，
 # 与只依赖 CURL 的 tagimg_io 分开，避免通用读写层被 Web 框架绑定。
 add_library(tagimg_drogon_io STATIC

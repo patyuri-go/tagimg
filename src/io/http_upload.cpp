@@ -133,9 +133,10 @@ std::size_t header_callback(char *data, std::size_t size, std::size_t nmemb,
 class CurlHttpUploader final : public IHttpUploader {
 public:
   [[nodiscard]] Result<HttpUploadResult, HttpUploadError>
-  upload(std::string_view url, std::span<const std::string> headers,
-         IByteReader &reader, std::size_t total_bytes,
-         const HttpUploadOptions &options) override {
+  request(HttpMethod method, std::string_view url,
+          std::span<const std::string> headers, IByteReader &reader,
+          std::size_t total_bytes,
+          const HttpUploadOptions &options) override {
     if (!is_http_url(url) || false) {
       return HttpUploadError::InvalidArgument;
     }
@@ -163,7 +164,6 @@ public:
     const std::string url_copy(url);
     bool configured =
         curl_easy_setopt(handle, CURLOPT_URL, url_copy.c_str()) == CURLE_OK &&
-        curl_easy_setopt(handle, CURLOPT_POST, 1L) == CURLE_OK &&
         curl_easy_setopt(handle, CURLOPT_NOSIGNAL, 1L) == CURLE_OK &&
         curl_easy_setopt(handle, CURLOPT_CONNECTTIMEOUT,
                          static_cast<long>(options.connect_timeout_seconds)) ==
@@ -181,11 +181,29 @@ public:
             CURLE_OK &&
         curl_easy_setopt(handle, CURLOPT_HEADERDATA, context_ptr) == CURLE_OK &&
         curl_easy_setopt(handle, CURLOPT_USERAGENT, "tagimg/0.1") == CURLE_OK;
-    if (total_bytes > 0) {
+
+    if (method == HttpMethod::Post) {
       configured =
           configured &&
-          curl_easy_setopt(handle, CURLOPT_POSTFIELDSIZE_LARGE,
-                           static_cast<curl_off_t>(total_bytes)) == CURLE_OK;
+          curl_easy_setopt(handle, CURLOPT_POST, 1L) == CURLE_OK;
+    } else {
+      configured =
+          configured &&
+          curl_easy_setopt(handle, CURLOPT_UPLOAD, 1L) == CURLE_OK;
+    }
+
+    if (total_bytes > 0) {
+      if (method == HttpMethod::Post) {
+        configured =
+            configured &&
+            curl_easy_setopt(handle, CURLOPT_POSTFIELDSIZE_LARGE,
+                             static_cast<curl_off_t>(total_bytes)) == CURLE_OK;
+      } else {
+        configured =
+            configured &&
+            curl_easy_setopt(handle, CURLOPT_INFILESIZE_LARGE,
+                             static_cast<curl_off_t>(total_bytes)) == CURLE_OK;
+      }
     }
     if (header_list != nullptr) {
       configured = configured && curl_easy_setopt(handle, CURLOPT_HTTPHEADER,
@@ -217,9 +235,6 @@ public:
     output.http_status = static_cast<int>(status);
     output.content_type = std::move(context.content_type);
     output.body = std::move(context.body);
-    if (status < 200 || status >= 300) {
-      return HttpUploadError::HttpError;
-    }
     return output;
   }
 };

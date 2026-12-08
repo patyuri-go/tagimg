@@ -60,11 +60,22 @@ target_link_libraries(tagimg_ai_test PRIVATE
 )
 gtest_discover_tests(tagimg_ai_test)
 
+add_executable(tagimg_storage_test
+    storage/storage_writer_test.cpp
+)
+target_link_libraries(tagimg_storage_test PRIVATE
+    tagimg_storage
+    GTest::gmock
+    GTest::gtest_main
+)
+gtest_discover_tests(tagimg_storage_test)
+
 add_executable(tagimg_db_test
     db/embeddings_test.cpp
     db/rescan_test.cpp
     db/delete_artworks_test.cpp
     db/delete_images_test.cpp
+    db/uploaded_artwork_writer_test.cpp
 )
 target_link_libraries(tagimg_db_test PRIVATE
     tagimg_config
@@ -72,10 +83,21 @@ target_link_libraries(tagimg_db_test PRIVATE
     GTest::gmock
     GTest::gtest_main
 )
-# DB 测试要读仓库根目录的 config.json（或 TAGIMG_TEST_CONFIG），
-# 因此显式指定工作目录。
+# DB 测试要读仓库根目录的 config.json（或 TAGIMG_TEST_CONFIG）。
+# 不要把 WORKING_DIRECTORY 指向源码根目录：gtest_discover_tests 会把
+# cmake_test_discovery_*.json 写到工作目录，污染源码树。这里保持默认的
+# 构建目录，只把配置路径注入测试环境。
+if(DEFINED ENV{TAGIMG_TEST_CONFIG} AND
+   NOT "$ENV{TAGIMG_TEST_CONFIG}" STREQUAL "")
+    get_filename_component(TAGIMG_DB_TEST_CONFIG
+        "$ENV{TAGIMG_TEST_CONFIG}" ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
+else()
+    set(TAGIMG_DB_TEST_CONFIG "${CMAKE_SOURCE_DIR}/config.json")
+endif()
+
 gtest_discover_tests(tagimg_db_test
-    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    PROPERTIES
+        ENVIRONMENT "TAGIMG_TEST_CONFIG=${TAGIMG_DB_TEST_CONFIG}"
 )
 
 add_executable(tagimg_job_test

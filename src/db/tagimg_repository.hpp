@@ -11,6 +11,7 @@
 #include "common/result.hpp"
 #include "db/tagimg_repository_interface.hpp"
 #include "db/tagimg_types.hpp"
+#include "db/uploaded_artwork_writer.hpp"
 #include "image/image_metadata.hpp"
 
 namespace tagimg {
@@ -92,6 +93,7 @@ private:
 // 实例内部维护小连接池，可被多线程调用。
 class TagimgRepository : public IImageLookup,
                          public IArtworkWriter,
+                         public IUploadedArtworkWriter,
                          public IArtworkReader,
                          public IArtworkRescanSession {
 public:
@@ -113,6 +115,13 @@ public:
   // 任意 entity_id 已在 images 表存在时返回 DuplicateImage。
   [[nodiscard]] Result<SavedArtwork, TagimgRepositoryError>
   save_artwork(const ArtworkInput &input) const override;
+
+  // 写入上传流程产生的作品、图片、标签、向量和元数据。
+  //
+  // 标题为空时写 SQL NULL；每张图片必须已有 entity_id 和 768 维 embedding。
+  // 所有写入在同一个事务内完成。
+  [[nodiscard]] Result<SavedArtwork, TagimgRepositoryError>
+  save_uploaded_artwork(const UploadedArtworkInput &input) const override;
 
   // 用已有图片新建作品。图片不存在或 ID 重复时返回 InvalidArgument。
   [[nodiscard]] Result<SavedArtwork, TagimgRepositoryError>

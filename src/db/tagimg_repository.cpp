@@ -2,9 +2,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <ctime>
 #include <cstdlib>
+#include <ctime>
 #include <map>
 #include <memory>
 #include <optional>
@@ -293,6 +296,15 @@ VALUES
 RETURNING id::text
 )sql";
 
+constexpr const char *kInsertUploadedImageSql = R"sql(
+INSERT INTO images
+  (entity_id, width, height, frame_count, mime_type, taken_at, scan_at)
+VALUES
+  (:entity_id, :width, :height, :frame_count, :mime_type,
+   CAST(:taken_at AS timestamp), COALESCE(CAST(:scan_at AS timestamp), now()))
+RETURNING id::text
+)sql";
+
 constexpr const char *kUpdateImageMetadataSql = R"sql(
 UPDATE images
 SET width = :width,
@@ -557,6 +569,26 @@ std::string insert_image_returning_id(soci::session &sql,
        soci::use(binding.frame_count, binding.frame_count_indicator),
        soci::use(binding.mime_type, binding.mime_type_indicator),
        soci::use(binding.taken_at, binding.taken_at_indicator));
+  const auto row = rows.begin();
+  if (row == rows.end()) {
+    return {};
+  }
+  return row->get<std::string>(0);
+}
+
+std::string insert_uploaded_image_returning_id(
+    soci::session &sql, const std::string &entity_id,
+    const ImageMetadata &metadata, const std::string &scan_at,
+    soci::indicator scan_at_indicator) {
+  ImageMetadataBinding binding = make_image_metadata_binding(metadata);
+  soci::rowset<soci::row> rows =
+      (sql.prepare << kInsertUploadedImageSql, soci::use(entity_id),
+       soci::use(binding.width, binding.width_indicator),
+       soci::use(binding.height, binding.height_indicator),
+       soci::use(binding.frame_count, binding.frame_count_indicator),
+       soci::use(binding.mime_type, binding.mime_type_indicator),
+       soci::use(binding.taken_at, binding.taken_at_indicator),
+       soci::use(scan_at, scan_at_indicator));
   const auto row = rows.begin();
   if (row == rows.end()) {
     return {};
@@ -930,6 +962,208 @@ write_artwork(soci::session &sql, const ArtworkWriteInput &input,
           sql << kInsertImageTagSql, soci::use(image_id),
               soci::use(*tag_id);
         }
+      }
+    }
+
+    transaction.commit();
+    return saved;
+  } catch (const std::exception &) {
+    return TagimgRepositoryError::QueryFailed;
+  }
+}
+
+std::string format_utc_timestamp(domain::Timestamp value) {
+  const std::time_t seconds =
+      static_cast<std::time_t>(value.time_since_epoch().count());
+  std::tm tm{};
+  gmtime_r(&seconds, &tm);
+  char buffer[64];
+  std::snprintf(buffer, sizeof(buffer), "%04d-%02d-%02dT%02d:%02d:%02dZ",
+                tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour,
+                tm.tm_min, tm.tm_sec);
+  return buffer;
+}
+
+std::string format_local_datetime(domain::LocalDateTime value) {
+  const std::time_t seconds =
+      static_cast<std::time_t>(value.time_since_epoch().count());
+  std::tm tm{};
+  gmtime_r(&seconds, &tm);
+  char buffer[64];
+  std::snprintf(buffer, sizeof(buffer), "%04d-%02d-%02d %02d:%02d:%02d",
+                tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour,
+                tm.tm_min, tm.tm_sec);
+  return buffer;
+}
+
+Result<SavedArtwork, TagimgRepositoryError>
+write_uploaded_artwork(soci::session &sql, const UploadedArtworkInput &input) {
+  if (input.images.empty()) {
+    return TagimgRepositoryError::InvalidArgument;
+  }
+
+  std::set<std::string> input_entity_ids;
+  for (const domain::NewImage &image : input.images) {
+    if (!image.entity_id || !is_uuid(image.entity_id->value)) {
+      return TagimgRepositoryError::InvalidArgument;
+    }
+    if (!input_entity_ids.insert(image.entity_id->value).second) {
+      return TagimgRepositoryError::DuplicateImage;
+    }
+    if (!image.embedding || image.embedding->size() != 768) {
+      return TagimgRepositoryError::InvalidArgument;
+    }
+    if (image.dimensions &&
+        (image.dimensions->width <= 0 || image.dimensions->height <= 0)) {
+      return TagimgRepositoryError::InvalidArgument;
+    }
+    if (image.frame_count && *image.frame_count <= 0) {
+      return TagimgRepositoryError::InvalidArgument;
+    }
+    if (image.mime_type && image.mime_type->empty()) {
+      return TagimgRepositoryError::InvalidArgument;
+    }
+    for (const domain::TagRef &tag : image.tags) {
+      if (tag.id) {
+        if (!is_uuid(tag.id->value)) {
+          return TagimgRepositoryError::InvalidArgument;
+        }
+      } else {
+        if (tag.name.empty()) {
+          return TagimgRepositoryError::InvalidArgument;
+        }
+        if (tag.category.empty()) {
+          return TagimgRepositoryError::TagHierarchyMissing;
+        }
+      }
+    }
+  }
+
+  try {
+    soci::transaction transaction(sql);
+
+    auto root_id = find_root_tag(sql);
+    if (!root_id) {
+      return TagimgRepositoryError::TagHierarchyMissing;
+    }
+
+    std::map<std::string, std::string> categories;
+    for (const domain::NewImage &image : input.images) {
+      for (const domain::TagRef &tag : image.tags) {
+        if (tag.id || categories.count(tag.category) > 0) {
+          continue;
+        }
+        auto category_id = find_child_tag(sql, *root_id, tag.category);
+        if (!category_id) {
+          return TagimgRepositoryError::TagHierarchyMissing;
+        }
+        categories.emplace(tag.category, *category_id);
+      }
+    }
+
+    std::string title;
+    soci::indicator title_indicator = soci::i_null;
+    if (input.artwork.title && !input.artwork.title->empty()) {
+      title = *input.artwork.title;
+      title_indicator = soci::i_ok;
+    }
+    std::string description = input.artwork.description.value_or("");
+    soci::indicator description_indicator =
+        input.artwork.description ? soci::i_ok : soci::i_null;
+    std::string published_at =
+        input.artwork.published_at
+            ? format_utc_timestamp(*input.artwork.published_at)
+            : "";
+    soci::indicator published_indicator =
+        input.artwork.published_at ? soci::i_ok : soci::i_null;
+
+    SavedArtwork saved;
+    {
+      soci::rowset<soci::row> rows =
+          (sql.prepare << kInsertArtworkSql, soci::use(title, title_indicator),
+           soci::use(description, description_indicator),
+           soci::use(published_at, published_indicator));
+      const auto row = rows.begin();
+      if (row == rows.end()) {
+        return TagimgRepositoryError::QueryFailed;
+      }
+      saved.artwork_id = row->get<std::string>(0);
+    }
+
+    for (std::size_t index = 0; index < input.images.size(); ++index) {
+      const domain::NewImage &image = input.images[index];
+      const std::string &entity_id = image.entity_id->value;
+      if (count_rows(sql, kCountImageSql, entity_id) > 0) {
+        return TagimgRepositoryError::DuplicateImage;
+      }
+
+      ImageMetadata metadata;
+      if (image.dimensions) {
+        metadata.width = image.dimensions->width;
+        metadata.height = image.dimensions->height;
+      }
+      metadata.frame_count = image.frame_count;
+      metadata.mime_type = image.mime_type;
+      if (image.taken_at) {
+        metadata.taken_at = format_local_datetime(*image.taken_at);
+      }
+      if (!is_valid_image_metadata(metadata)) {
+        return TagimgRepositoryError::InvalidArgument;
+      }
+
+      const std::string scan_at =
+          image.scan_at ? format_utc_timestamp(*image.scan_at) : "";
+      const soci::indicator scan_at_indicator =
+          image.scan_at ? soci::i_ok : soci::i_null;
+      std::string image_id = insert_uploaded_image_returning_id(
+          sql, entity_id, metadata, scan_at, scan_at_indicator);
+      if (image_id.empty()) {
+        return TagimgRepositoryError::QueryFailed;
+      }
+      saved.image_ids.push_back(image_id);
+
+      const int position = static_cast<int>(index);
+      sql << kInsertArtworkImageSql, soci::use(saved.artwork_id),
+          soci::use(image_id), soci::use(position);
+
+      const std::string embedding_literal = pgvector_literal(*image.embedding);
+      sql << kUpsertClipEmbeddingSql, soci::use(image_id),
+          soci::use(embedding_literal);
+
+      std::set<std::string> existing_tags;
+      std::set<std::string> new_tags;
+      for (const domain::TagRef &tag : image.tags) {
+        if (tag.id) {
+          if (!existing_tags.insert(tag.id->value).second) {
+            continue;
+          }
+          if (count_rows(sql, kCountTagSql, tag.id->value) == 0) {
+            return TagimgRepositoryError::UnknownTag;
+          }
+          sql << kInsertImageTagSql, soci::use(image_id),
+              soci::use(tag.id->value);
+          continue;
+        }
+
+        const std::string key = tag.category + "\x1f" + tag.name;
+        if (!new_tags.insert(key).second) {
+          continue;
+        }
+        auto category_it = categories.find(tag.category);
+        if (category_it == categories.end()) {
+          return TagimgRepositoryError::TagHierarchyMissing;
+        }
+        auto tag_id = find_child_tag(sql, category_it->second, tag.name);
+        if (!tag_id) {
+          std::string created =
+              insert_returning_id(sql, kInsertTagSql, category_it->second);
+          if (created.empty()) {
+            return TagimgRepositoryError::QueryFailed;
+          }
+          sql << kInsertTagNameSql, soci::use(created), soci::use(tag.name);
+          tag_id = std::move(created);
+        }
+        sql << kInsertImageTagSql, soci::use(image_id), soci::use(*tag_id);
       }
     }
 
@@ -1714,6 +1948,22 @@ TagimgRepository::save_artwork(const ArtworkInput &input) const {
     db_detail::PoolLease lease(*impl_->pool);
     soci::session &sql = impl_->pool->at(lease.position());
     return write_artwork(sql, write, input.entity_ids, {}, false);
+  } catch (const std::exception &) {
+    return TagimgRepositoryError::QueryFailed;
+  }
+}
+
+Result<SavedArtwork, TagimgRepositoryError>
+TagimgRepository::save_uploaded_artwork(
+    const UploadedArtworkInput &input) const {
+  if (!impl_ || !impl_->pool) {
+    return TagimgRepositoryError::ConnectionFailed;
+  }
+
+  try {
+    db_detail::PoolLease lease(*impl_->pool);
+    soci::session &sql = impl_->pool->at(lease.position());
+    return write_uploaded_artwork(sql, input);
   } catch (const std::exception &) {
     return TagimgRepositoryError::QueryFailed;
   }
