@@ -48,7 +48,6 @@ public:
                 StorageConfig storage,
                 ImageStreamMode mode = ImageStreamMode::Proxy,
                 ImageProcessingConfig processing = {},
-                std::filesystem::path work_dir = {},
                 std::shared_ptr<ConnectionRegistry> registry = {},
                 std::shared_ptr<ImageCacheStore> image_cache = {});
 

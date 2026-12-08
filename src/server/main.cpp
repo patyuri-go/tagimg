@@ -192,9 +192,6 @@ int main() {
   // CLIP 与 tagger 共用同一个 sidecar；CPU 上 ViT-L/14 明显更慢，超时单独配置。
   auto embedder = std::make_shared<tagimg::ClipEmbedder>(
       endpoint, std::chrono::seconds(config->ai.clip_timeout_seconds));
-  const std::filesystem::path work_dir(
-      env_or("TAGIMG_WORK_DIR",
-             (std::filesystem::temp_directory_path() / "tagimg").string()));
 
   auto tagimg_repository_shared =
       std::shared_ptr<const tagimg::TagimgRepository>(
@@ -246,12 +243,12 @@ int main() {
   auto connection_registry = std::make_shared<tagimg::ConnectionRegistry>();
   auto image_streamer = std::make_shared<tagimg::ImageStreamer>(
       tagimg_repository_shared, config->storage, config->http.image_mode,
-      image_processing, work_dir, connection_registry, image_cache);
+      image_processing, connection_registry, image_cache);
 
   // 扫描任务由 REST 与 GraphQL 共用同一个服务实例。
   auto runtime = std::make_shared<tagimg::ServiceRuntime>(
-      config->storage, tagimg_repository_shared, tagger, embedder, work_dir,
-      ai_health, image_cache, image_processing);
+      config->storage, tagimg_repository_shared, tagger, embedder, ai_health,
+      image_cache, image_processing);
 
   auto service = std::make_shared<tagimg::ApiService>(runtime);
   auto graphql_service = std::make_shared<tagimg::GraphQLService>(

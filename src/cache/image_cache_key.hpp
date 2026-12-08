@@ -37,11 +37,22 @@ struct ImageCacheKey {
   ImageCacheParams params;
 };
 
+// 「未入库图片缓存的结构体」：没有 image_id，只描述落盘格式。
+struct UnstoredImageCacheSpec {
+  // 文件扩展名，不含点。空串按 "bin" 处理。
+  std::string extension = "bin";
+  // 内容 MIME；为空时由实现按扩展名推断。
+  std::string content_type;
+};
+
 // 质量分级即尺寸分级：质量越高优先级越低，数值越小越先淘汰。
 [[nodiscard]] int preset_priority(ImageSizePreset preset) noexcept;
 
 // 小写化扩展名；空串返回 "bin"。
 [[nodiscard]] std::string normalize_extension(std::string_view extension);
+
+// 扩展名是否可作为落盘后缀：非空、不超过 8 个字符、只含小写字母/数字。
+[[nodiscard]] bool is_valid_extension(std::string_view extension) noexcept;
 
 // 校验 image_id 与非空扩展名。扩展名会先小写化。
 [[nodiscard]] bool is_valid_cache_key(const ImageCacheKey &key) noexcept;

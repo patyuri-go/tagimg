@@ -156,8 +156,7 @@ struct JobContext {
   std::reference_wrapper<WdTagger> tagger;
   std::reference_wrapper<ClipEmbedder> embedder;
   std::reference_wrapper<const AiHealthClient> ai_health;
-  std::filesystem::path work_dir;
-  // 可为空；为空表示缓存未启用。
+  // 必须非空；缓存禁用时传 enabled=false 的 store。
   std::shared_ptr<ImageCacheStore> image_cache;
   // 重扫后按当前配置构造变体 key，用于清理旧变体。
   ImageProcessingConfig image_processing;

@@ -1,6 +1,8 @@
 #pragma once
 
+#include <filesystem>
 #include <memory>
+#include <optional>
 
 #include "cache/cache_object.hpp"
 
@@ -16,7 +18,8 @@ namespace tagimg::cache {
 
 // 图片缓存对象的库内实现。外部只通过 ICacheObject 使用它，
 // 由 ImageCacheStore 的 find()/create() 构造。
-class StoredImageCacheObject final : public ICacheObject {
+class StoredImageCacheObject final : public ICacheObject,
+                                     public ILocalFileObject {
 public:
   ~StoredImageCacheObject() override;
 
@@ -36,6 +39,9 @@ public:
   [[nodiscard]] std::uint64_t size() const noexcept override;
 
   [[nodiscard]] Result<void, CacheError> remove() override;
+
+  [[nodiscard]] std::optional<std::filesystem::path>
+  local_path() const override;
 
 private:
   friend class tagimg::ImageCacheStore;

@@ -37,6 +37,11 @@ public:
   [[nodiscard]] Result<std::unique_ptr<cache::ICacheObject>, cache::CacheError>
   create(const ImageCacheKey &key);
 
+  // 创建一个未入库对象：不要求 enabled，不碰 SQLite；文件留在 tmp 目录，
+  // commit() 只固化内容，最后一个引用释放时删除。
+  [[nodiscard]] Result<std::unique_ptr<cache::ICacheObject>, cache::CacheError>
+  create_transient(const UnstoredImageCacheSpec &spec);
+
 private:
   struct Impl;
   explicit ImageCacheStore(std::unique_ptr<Impl> impl);

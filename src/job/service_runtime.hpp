@@ -22,7 +22,6 @@ public:
                  std::shared_ptr<const TagimgRepository> tagimg_repository,
                  std::shared_ptr<WdTagger> tagger,
                  std::shared_ptr<ClipEmbedder> embedder,
-                 std::filesystem::path work_dir,
                  const AiHealthClient &ai_health,
                  std::shared_ptr<ImageCacheStore> image_cache = {},
                  ImageProcessingConfig image_processing = {});

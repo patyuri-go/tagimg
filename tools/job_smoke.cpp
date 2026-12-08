@@ -13,6 +13,7 @@
 #include "ai/clip_embedder.hpp"
 #include "ai/health.hpp"
 #include "ai/tagger.hpp"
+#include "cache/image_cache_store.hpp"
 #include "common/config.hpp"
 #include "db/tagimg_repository.hpp"
 #include "job/add_job.hpp"
@@ -22,7 +23,7 @@ namespace {
 
 int print_usage(const char *program) {
   std::cerr << "usage: " << program
-            << " [--config PATH] [--endpoint URL] [--work-dir DIR]"
+            << " [--config PATH] [--endpoint URL]"
                " [--title TITLE] ENTITY_ID\n";
   return 2;
 }
@@ -32,7 +33,6 @@ int print_usage(const char *program) {
 int main(int argc, char **argv) {
   std::filesystem::path config_path = "config.json";
   std::string endpoint = "http://127.0.0.1:8001";
-  std::filesystem::path work_dir = "tmp";
   std::string title = "job-smoke-test";
   std::string entity_id;
 
@@ -49,8 +49,6 @@ int main(int argc, char **argv) {
       config_path = next_value();
     } else if (argument == "--endpoint") {
       endpoint = next_value();
-    } else if (argument == "--work-dir") {
-      work_dir = next_value();
     } else if (argument == "--title") {
       title = next_value();
     } else if (argument.rfind("--", 0) == 0) {
@@ -70,6 +68,16 @@ int main(int argc, char **argv) {
     return 2;
   }
 
+  auto opened_cache =
+      tagimg::ImageCacheStore::open(config->cache, config_path.parent_path());
+  if (!opened_cache) {
+    std::cerr << "image cache open error: "
+              << tagimg::cache::to_string(opened_cache.error()) << '\n';
+    return 2;
+  }
+  auto image_cache =
+      std::make_shared<tagimg::ImageCacheStore>(std::move(*opened_cache));
+
   tagimg::TagimgDbConfig tagimg_db_config;
   tagimg_db_config.host = config->database.host;
   tagimg_db_config.port = config->database.port;
@@ -87,10 +95,9 @@ int main(int argc, char **argv) {
   tagimg::WdTagger tagger(endpoint, config->ai.wd14_threshold);
   tagimg::ClipEmbedder embedder(endpoint);
   tagimg::AiHealthClient ai_health(endpoint);
-  tagimg::JobContext context{config->storage,
-                             std::cref(**tagimg_repository), std::ref(tagger),
-                             std::ref(embedder), std::cref(ai_health),
-                             work_dir};
+  tagimg::JobContext context{
+      config->storage,    std::cref(**tagimg_repository), std::ref(tagger),
+      std::ref(embedder), std::cref(ai_health),           image_cache};
 
   tagimg::JobWorker worker(context);
 

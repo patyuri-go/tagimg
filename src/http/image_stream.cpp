@@ -35,7 +35,6 @@
 #include "image/animated_avif.hpp"
 #include "io/byte_io.hpp"
 #include "io/byte_stream.hpp"
-#include "io/temp_file.hpp"
 
 namespace tagimg {
 namespace {
@@ -547,8 +546,8 @@ struct ImageStreamer::Impl : std::enable_shared_from_this<ImageStreamer::Impl> {
     // 源文件下载时同步写入的缓存对象。
     std::shared_ptr<SourceCacheState> source_cache;
     std::atomic<bool> source_cache_active{false};
-    // 旧的临时文件兜底；缓存不可用/超限时才会设置。
-    std::shared_ptr<TempFile> temp_pin;
+    // 临时缓存对象兜底；保活到 session 结束。
+    std::shared_ptr<cache::ICacheObject> temp_pin;
     // pump 是否已经开始；用于回收「客户端在响应前断开」的会话。
     std::atomic<bool> started{false};
     // 是否占用了转码并发槽位；在 Impl::mutex 保护下读写，由 finish() 释放。
@@ -571,12 +570,10 @@ struct ImageStreamer::Impl : std::enable_shared_from_this<ImageStreamer::Impl> {
   Impl(std::shared_ptr<const TagimgRepository> image_repository,
        StorageConfig storage_config, ImageStreamMode stream_mode,
        ImageProcessingConfig processing_config,
-       std::filesystem::path work_dir_value,
        std::shared_ptr<ConnectionRegistry> registry_value,
        std::shared_ptr<ImageCacheStore> cache_value)
       : images(std::move(image_repository)), storage(std::move(storage_config)),
         mode(stream_mode), processing(processing_config),
-        work_dir(std::move(work_dir_value)),
         registry(std::move(registry_value)),
         image_cache(std::move(cache_value)) {
     const std::uint32_t count =
@@ -596,7 +593,6 @@ struct ImageStreamer::Impl : std::enable_shared_from_this<ImageStreamer::Impl> {
   StorageConfig storage;
   ImageStreamMode mode = ImageStreamMode::Proxy;
   ImageProcessingConfig processing;
-  std::filesystem::path work_dir;
   std::shared_ptr<ConnectionRegistry> registry;
   std::shared_ptr<ImageCacheStore> image_cache;
 
@@ -1457,20 +1453,48 @@ ImageStreamer::Impl::ProcessResult ImageStreamer::Impl::process_temp(
     return ProcessResult::TimedOut;
   }
 
-  auto file_result = TempFile::create(work_dir, ".img");
-  if (!file_result) {
+  if (!image_cache) {
     {
       std::lock_guard lock(mutex);
       session->stream.reset();
     }
     source->cancel();
     fail(session, options, drogon::k500InternalServerError,
-         "IMAGE_PROCESSING_FAILED", "could not create temp file", false,
+         "IMAGE_PROCESSING_FAILED", "image cache is not configured", false,
          callback);
     return ProcessResult::Done;
   }
-  auto temp = std::make_shared<TempFile>(std::move(*file_result));
 
+  UnstoredImageCacheSpec spec;
+  spec.extension = "img";
+  auto created = image_cache->create_transient(spec);
+  if (!created) {
+    {
+      std::lock_guard lock(mutex);
+      session->stream.reset();
+    }
+    source->cancel();
+    fail(session, options, drogon::k500InternalServerError,
+         "IMAGE_PROCESSING_FAILED", "could not create temp cache object", false,
+         callback);
+    return ProcessResult::Done;
+  }
+  auto object = std::shared_ptr<cache::ICacheObject>(std::move(*created));
+  auto opened_writer = object->open_write();
+  if (!opened_writer) {
+    {
+      std::lock_guard lock(mutex);
+      session->stream.reset();
+    }
+    source->cancel();
+    fail(session, options, drogon::k500InternalServerError,
+         "IMAGE_PROCESSING_FAILED", "could not open temp cache writer", false,
+         callback);
+    return ProcessResult::Done;
+  }
+  auto writer = std::move(*opened_writer);
+
+  std::uint64_t bytes = 0;
   std::vector<std::byte> buffer(kChunkBytes);
   for (;;) {
     if (session->context->cancelled()) {
@@ -1503,8 +1527,8 @@ ImageStreamer::Impl::ProcessResult ImageStreamer::Impl::process_temp(
     if (*read == 0) {
       break;
     }
-    const auto write = temp->write(
-        std::span<const std::byte>(buffer.data(), *read));
+    const auto write =
+        writer->write(std::span<const std::byte>(buffer.data(), *read));
     if (!write) {
       {
         std::lock_guard lock(mutex);
@@ -1512,12 +1536,13 @@ ImageStreamer::Impl::ProcessResult ImageStreamer::Impl::process_temp(
       }
       source->cancel();
       fail(session, options, drogon::k500InternalServerError,
-           "IMAGE_PROCESSING_FAILED", "could not write temp file", false,
+           "IMAGE_PROCESSING_FAILED", "could not write temp cache", false,
            callback);
       return ProcessResult::Done;
     }
+    bytes += *read;
   }
-  if (temp->size() == 0) {
+  if (bytes == 0) {
     {
       std::lock_guard lock(mutex);
       session->stream.reset();
@@ -1525,27 +1550,38 @@ ImageStreamer::Impl::ProcessResult ImageStreamer::Impl::process_temp(
     source->cancel();
     return ProcessResult::Retry;
   }
-  if (!temp->close()) {
+  if (!writer->finish()) {
     {
       std::lock_guard lock(mutex);
       session->stream.reset();
     }
     source->cancel();
     fail(session, options, drogon::k500InternalServerError,
-         "IMAGE_PROCESSING_FAILED", "could not close temp file", false,
+         "IMAGE_PROCESSING_FAILED", "could not finish temp cache", false,
          callback);
     return ProcessResult::Done;
   }
+  writer.reset();
   {
     std::lock_guard lock(mutex);
     session->stream.reset();
   }
   source.reset();
-  session->temp_pin = temp;
+  session->temp_pin = object;
+
+  auto *local = dynamic_cast<cache::ILocalFileObject *>(object.get());
+  auto path = local != nullptr ? local->local_path() : std::nullopt;
+  if (!path) {
+    fail(session, options, drogon::k500InternalServerError,
+         "IMAGE_PROCESSING_FAILED", "temp cache has no local path", false,
+         callback);
+    return ProcessResult::Done;
+  }
+  const std::filesystem::path &read_path = *path;
 
   std::string load_mime;
   {
-    std::ifstream probe(temp->path(), std::ios::binary);
+    std::ifstream probe(read_path, std::ios::binary);
     if (probe) {
       std::array<char, kSniffBytes> head{};
       probe.read(head.data(), static_cast<std::streamsize>(head.size()));
@@ -1557,12 +1593,11 @@ ImageStreamer::Impl::ProcessResult ImageStreamer::Impl::process_temp(
 
   VipsImage *raw_image = nullptr;
   if (mime_supports_multipage_load(load_mime)) {
-    raw_image = vips_image_new_from_file(temp->path().c_str(), "access",
-                                         VIPS_ACCESS_SEQUENTIAL, "n", -1,
-                                         nullptr);
-  } else {
     raw_image = vips_image_new_from_file(
-        temp->path().c_str(), "access", VIPS_ACCESS_SEQUENTIAL, nullptr);
+        read_path.c_str(), "access", VIPS_ACCESS_SEQUENTIAL, "n", -1, nullptr);
+  } else {
+    raw_image = vips_image_new_from_file(read_path.c_str(), "access",
+                                         VIPS_ACCESS_SEQUENTIAL, nullptr);
   }
   if (raw_image == nullptr) {
     log_vips_error("temp file decode failed");
@@ -2295,12 +2330,10 @@ void ImageStreamer::Impl::shutdown() {
 ImageStreamer::ImageStreamer(std::shared_ptr<const TagimgRepository> images,
                              StorageConfig storage, ImageStreamMode mode,
                              ImageProcessingConfig processing,
-                             std::filesystem::path work_dir,
                              std::shared_ptr<ConnectionRegistry> registry,
                              std::shared_ptr<ImageCacheStore> image_cache)
     : impl_(std::make_shared<Impl>(std::move(images), std::move(storage), mode,
-                                   processing, std::move(work_dir),
-                                   std::move(registry),
+                                   processing, std::move(registry),
                                    std::move(image_cache))) {
 }
 

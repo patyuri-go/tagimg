@@ -21,18 +21,6 @@ bool is_valid_image_id(const std::string &image_id) noexcept {
   return true;
 }
 
-bool is_valid_extension(const std::string &extension) noexcept {
-  if (extension.empty() || extension.size() > 8) {
-    return false;
-  }
-  for (const unsigned char ch : extension) {
-    if (!std::islower(ch) && !std::isdigit(ch)) {
-      return false;
-    }
-  }
-  return true;
-}
-
 } // namespace
 
 int preset_priority(ImageSizePreset preset) noexcept {
@@ -61,6 +49,18 @@ std::string normalize_extension(std::string_view extension) {
     normalized.push_back(static_cast<char>(std::tolower(ch)));
   }
   return normalized;
+}
+
+bool is_valid_extension(std::string_view extension) noexcept {
+  if (extension.empty() || extension.size() > 8) {
+    return false;
+  }
+  for (const unsigned char ch : extension) {
+    if (!std::islower(ch) && !std::isdigit(ch)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool is_valid_cache_key(const ImageCacheKey &key) noexcept {

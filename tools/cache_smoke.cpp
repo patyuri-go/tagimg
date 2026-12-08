@@ -3,6 +3,7 @@
 // 覆盖：未命中、写入/提交/读取、双轨可见性、未提交清理、写流状态机、
 // 优先级淘汰、LRU 刷新、占用中跳过、超上限放弃、自愈、启动对账、
 // 并发写同一 key、禁用仓库、remove 失效语义、源/变体 key 构造。
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -28,6 +29,7 @@ using tagimg::ImageCacheConfig;
 using tagimg::ImageCacheKey;
 using tagimg::ImageCacheStore;
 using tagimg::ImageSizePreset;
+using tagimg::UnstoredImageCacheSpec;
 using tagimg::cache::CacheCommit;
 using tagimg::cache::CacheError;
 using tagimg::cache::ICacheObject;
@@ -723,6 +725,208 @@ bool test_recreate_after_remove() {
   return true;
 }
 
+bool test_transient_enabled() {
+  const auto root = make_root("transient_enabled");
+  {
+    auto opened =
+        ImageCacheStore::open(make_config(root, 0), root.parent_path());
+    CHECK(opened);
+    auto store = std::move(*opened);
+
+    UnstoredImageCacheSpec spec;
+    spec.extension = "img";
+    spec.content_type = "image/jpeg";
+    auto created = store.create_transient(spec);
+    CHECK(created);
+    auto object = std::move(*created);
+
+    CHECK(object->metadata().has_value());
+    CHECK(object->metadata()->content_type == "image/jpeg");
+    CHECK(object->size() == 0);
+
+    auto writer = object->open_write();
+    CHECK(writer);
+    const std::string payload = "transient payload";
+    auto written = (*writer)->write(std::span<const std::byte>(
+        reinterpret_cast<const std::byte *>(payload.data()), payload.size()));
+    CHECK(written);
+    CHECK(*written == payload.size());
+    CHECK((*writer)->finish());
+    writer->reset();
+
+    CHECK(object->size() == payload.size());
+
+    auto *local = dynamic_cast<tagimg::cache::ILocalFileObject *>(object.get());
+    CHECK(local != nullptr);
+    auto path = local->local_path();
+    CHECK(path.has_value());
+    CHECK(std::filesystem::exists(*path));
+    CHECK(path->parent_path() == root / "tmp");
+
+    std::string content;
+    CHECK(read_all(*object, content));
+    CHECK(content == payload);
+    CHECK(read_all(*object, content));
+    CHECK(content == payload);
+
+    tagimg::cache::CacheMetadata metadata;
+    metadata.content_type = "image/png";
+    CHECK(object->set_metadata(std::move(metadata)));
+    CHECK(object->metadata()->content_type == "image/png");
+
+    auto committed = object->commit();
+    CHECK(committed);
+    CHECK(*committed == CacheCommit::Committed);
+    auto repeated = object->commit();
+    CHECK(repeated);
+    CHECK(*repeated == CacheCommit::Committed);
+
+    CHECK(read_all(*object, content));
+    CHECK(content == payload);
+    CHECK(local->local_path().has_value());
+
+    tagimg::cache::CacheMetadata late;
+    late.content_type = "image/webp";
+    auto rejected = object->set_metadata(std::move(late));
+    CHECK(!rejected);
+    CHECK(rejected.error() == CacheError::InvalidArgument);
+
+    CHECK(cached_files(root).empty());
+
+    CHECK(object->remove().has_value());
+    CHECK(!local->local_path().has_value());
+    auto after_remove = object->open_read();
+    CHECK(!after_remove);
+    CHECK(after_remove.error() == CacheError::Closed);
+    CHECK(object->remove().has_value());
+    CHECK(count_files(root, ".part") == 0);
+  }
+  std::filesystem::remove_all(root);
+  return true;
+}
+
+bool test_transient_disabled() {
+  const auto root = make_root("transient_disabled");
+  std::filesystem::path path;
+  {
+    ImageCacheConfig config;
+    config.enabled = false;
+    config.directory = root;
+    config.reconcile_on_open = true;
+    auto opened = ImageCacheStore::open(config, root.parent_path());
+    CHECK(opened);
+    auto store = std::move(*opened);
+    CHECK(!store.enabled());
+
+    UnstoredImageCacheSpec spec;
+    spec.extension = "img";
+    auto created = store.create_transient(spec);
+    CHECK(created);
+    auto object = std::move(*created);
+    auto writer = object->open_write();
+    CHECK(writer);
+    const std::string payload = "disabled store";
+    auto written = (*writer)->write(std::span<const std::byte>(
+        reinterpret_cast<const std::byte *>(payload.data()), payload.size()));
+    CHECK(written);
+    CHECK((*writer)->finish());
+    writer->reset();
+
+    auto *local = dynamic_cast<tagimg::cache::ILocalFileObject *>(object.get());
+    CHECK(local != nullptr);
+    auto local_path = local->local_path();
+    CHECK(local_path.has_value());
+    path = *local_path;
+    CHECK(std::filesystem::exists(path));
+    CHECK(path.parent_path() == root / "tmp");
+    CHECK(!std::filesystem::exists(root / "index.sqlite3"));
+  }
+  CHECK(!std::filesystem::exists(path));
+  CHECK(count_files(root, ".part") == 0);
+  std::filesystem::remove_all(root);
+  return true;
+}
+
+bool test_transient_remove_invalidates() {
+  const auto root = make_root("transient_remove");
+  {
+    auto opened =
+        ImageCacheStore::open(make_config(root, 0), root.parent_path());
+    CHECK(opened);
+    auto store = std::move(*opened);
+    UnstoredImageCacheSpec spec;
+    spec.extension = "img";
+    auto created = store.create_transient(spec);
+    CHECK(created);
+    auto object = std::move(*created);
+    auto writer = object->open_write();
+    CHECK(writer);
+    const std::string payload = "0123456789abcdef";
+    auto written = (*writer)->write(std::span<const std::byte>(
+        reinterpret_cast<const std::byte *>(payload.data()), payload.size()));
+    CHECK(written);
+    CHECK((*writer)->finish());
+    writer->reset();
+
+    auto reader = object->open_read();
+    CHECK(reader);
+    std::array<std::byte, 4> buffer{};
+    auto first = (*reader)->read(buffer);
+    CHECK(first);
+    CHECK(*first == buffer.size());
+
+    CHECK(object->remove().has_value());
+    auto next = (*reader)->read(buffer);
+    CHECK(!next);
+    CHECK(next.error() == tagimg::io::ByteIoError::Closed);
+
+    auto *local = dynamic_cast<tagimg::cache::ILocalFileObject *>(object.get());
+    CHECK(local != nullptr);
+    CHECK(!local->local_path().has_value());
+    auto reopened = object->open_read();
+    CHECK(!reopened);
+    CHECK(reopened.error() == CacheError::Closed);
+  }
+  std::filesystem::remove_all(root);
+  return true;
+}
+
+bool test_transient_commit_keeps_tmp_until_destroy() {
+  const auto root = make_root("transient_commit");
+  std::filesystem::path path;
+  {
+    auto opened =
+        ImageCacheStore::open(make_config(root, 0), root.parent_path());
+    CHECK(opened);
+    auto store = std::move(*opened);
+    UnstoredImageCacheSpec spec;
+    spec.extension = "img";
+    auto created = store.create_transient(spec);
+    CHECK(created);
+    auto object = std::move(*created);
+    auto writer = object->open_write();
+    CHECK(writer);
+    const std::string payload = "kept";
+    auto written = (*writer)->write(std::span<const std::byte>(
+        reinterpret_cast<const std::byte *>(payload.data()), payload.size()));
+    CHECK(written);
+    CHECK((*writer)->finish());
+    writer->reset();
+    CHECK(object->commit().has_value());
+
+    auto *local = dynamic_cast<tagimg::cache::ILocalFileObject *>(object.get());
+    CHECK(local != nullptr);
+    auto local_path = local->local_path();
+    CHECK(local_path.has_value());
+    path = *local_path;
+    CHECK(std::filesystem::exists(path));
+  }
+  CHECK(!std::filesystem::exists(path));
+  CHECK(count_files(root, ".part") == 0);
+  std::filesystem::remove_all(root);
+  return true;
+}
+
 bool test_key_helpers() {
   const auto source = tagimg::make_source_cache_key("img-key", "image/jpeg");
   CHECK(source.params.preset == ImageSizePreset::Original);
@@ -749,14 +953,16 @@ bool test_key_helpers() {
 } // namespace
 
 int main() {
-  const bool ok = test_miss() && test_write_commit_read() &&
-                  test_write_state_machine() && test_abort_cleanup() &&
-                  test_oversize_skip() && test_skip_closes_handle() &&
-                  test_eviction_priority() && test_last_hit_lru() &&
-                  test_skip_in_use() && test_self_heal() && test_reconcile() &&
-                  test_concurrent_same_key() && test_disabled_store() &&
-                  test_remove_invalidates() && test_remove_pending_write() &&
-                  test_recreate_after_remove() && test_key_helpers();
+  const bool ok =
+      test_miss() && test_write_commit_read() && test_write_state_machine() &&
+      test_abort_cleanup() && test_oversize_skip() &&
+      test_skip_closes_handle() && test_eviction_priority() &&
+      test_last_hit_lru() && test_skip_in_use() && test_self_heal() &&
+      test_reconcile() && test_concurrent_same_key() && test_disabled_store() &&
+      test_remove_invalidates() && test_remove_pending_write() &&
+      test_recreate_after_remove() && test_transient_enabled() &&
+      test_transient_disabled() && test_transient_remove_invalidates() &&
+      test_transient_commit_keeps_tmp_until_destroy() && test_key_helpers();
   if (!ok || g_failures != 0) {
     std::cerr << "cache smoke failed: " << g_failures << " failure(s)\n";
     return 1;

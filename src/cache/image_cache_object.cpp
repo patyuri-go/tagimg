@@ -192,7 +192,7 @@ private:
 };
 
 ObjectImpl::~ObjectImpl() {
-  if (writer && !committed && !temporary_path.empty()) {
+  if (!temporary_path.empty() && (transient || (writer && !committed))) {
     std::error_code error;
     std::filesystem::remove(temporary_path, error);
   }
@@ -231,7 +231,8 @@ StoredImageCacheObject::open_read() {
     return CacheError::NotFound;
   }
 
-  const auto &path = impl.committed ? impl.final_path : impl.temporary_path;
+  const auto &path = (impl.transient || !impl.committed) ? impl.temporary_path
+                                                         : impl.final_path;
   auto input = std::make_unique<std::ifstream>(path, std::ios::binary);
   if (!*input) {
     // 文件被淘汰或删除：按未命中处理，下一次 find 会自愈索引。
@@ -278,6 +279,17 @@ Result<CacheCommit, CacheError> StoredImageCacheObject::commit() {
     }
     if (!impl.writer || !impl.finished) {
       return CacheError::InvalidArgument;
+    }
+    if (impl.transient) {
+      // 未入库对象只固化内容：不写索引、不 rename，文件留在 tmp 到析构。
+      impl.committed = true;
+      impl.readable = true;
+      if (impl.writer && !impl.writer_released) {
+        cache_detail::release_use_locked(*impl.state, impl.canonical_key,
+                                         false);
+        impl.writer_released = true;
+      }
+      return CacheCommit::Committed;
     }
     content_type = impl.metadata.content_type;
     priority = preset_priority(impl.key.params.preset);
@@ -395,6 +407,9 @@ Result<void, CacheError> StoredImageCacheObject::remove() {
 
   std::error_code error;
   std::filesystem::remove(temporary, error);
+  if (impl.transient) {
+    return {};
+  }
   if (!has_file) {
     return {};
   }
@@ -427,6 +442,23 @@ Result<void, CacheError> StoredImageCacheObject::remove() {
   }
   std::filesystem::remove(state->root / relative, error);
   return {};
+}
+
+std::optional<std::filesystem::path>
+StoredImageCacheObject::local_path() const {
+  if (!impl_) {
+    return std::nullopt;
+  }
+  auto &impl = *impl_;
+  std::lock_guard<std::mutex> lock(impl.state->mutex);
+  if (impl.removed || (impl.closed_flag && impl.closed_flag->load()) ||
+      !impl.readable) {
+    return std::nullopt;
+  }
+  if (impl.transient || !impl.committed) {
+    return impl.temporary_path;
+  }
+  return impl.final_path;
 }
 
 } // namespace tagimg::cache

@@ -1,7 +1,9 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -61,7 +63,7 @@ struct CacheMetadata {
 //
 // 读取：open_read() 得到流，循环 read() 直到返回 0。
 // 写入：open_write() 得到流，循环 write()，再 finish() 表示字节写完；
-//       最后 commit() 把内容入库。
+//       最后 commit() 结束写入并稳定内容，是否入库由实现决定。
 //
 // 可见性以 commit() 为界：
 // - finish() 之后本句柄可以 open_read() 读到自己刚写入的内容，
@@ -93,8 +95,8 @@ public:
   [[nodiscard]] virtual Result<std::unique_ptr<io::IByteWriter>, CacheError>
   open_write() = 0;
 
-  // 把已 finish 的内容提交入库。未 finish 时返回 InvalidArgument，
-  // 已提交时幂等返回 Committed。
+  // 结束写入并稳定内容；是否真正入库由实现决定。未 finish 时返回
+  // InvalidArgument，已提交时幂等返回 Committed。
   [[nodiscard]] virtual Result<CacheCommit, CacheError> commit() = 0;
 
   // 写入元数据；commit() 之后返回 InvalidArgument。
@@ -112,6 +114,29 @@ public:
 
 protected:
   ICacheObject() = default;
+};
+
+// 有本地文件能力的缓存对象。
+//
+// 只作为不得不用本地路径时的兜底；能用流的地方都应走 ICacheObject。
+// 返回的路径只在对象存活期间有效：stored 对象 commit() 时的 rename 会让
+// 此前取得的路径失效。
+class ILocalFileObject {
+public:
+  virtual ~ILocalFileObject() = default;
+
+  ILocalFileObject(const ILocalFileObject &) = delete;
+  ILocalFileObject &operator=(const ILocalFileObject &) = delete;
+  ILocalFileObject(ILocalFileObject &&) = delete;
+  ILocalFileObject &operator=(ILocalFileObject &&) = delete;
+
+  // 内容完整（已 finish 或已 commit）且对象未失效时返回路径；
+  // remove()、关闭或尚未 finish 时返回 nullopt。
+  [[nodiscard]] virtual std::optional<std::filesystem::path>
+  local_path() const = 0;
+
+protected:
+  ILocalFileObject() = default;
 };
 
 } // namespace tagimg::cache

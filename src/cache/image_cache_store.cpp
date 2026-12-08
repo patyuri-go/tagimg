@@ -651,4 +651,45 @@ ImageCacheStore::create(const ImageCacheKey &key) {
       new cache::StoredImageCacheObject(std::move(object)));
 }
 
+Result<std::unique_ptr<cache::ICacheObject>, cache::CacheError>
+ImageCacheStore::create_transient(const UnstoredImageCacheSpec &spec) {
+  if (!impl_ || !impl_->state) {
+    return cache::CacheError::Io;
+  }
+  const auto state = impl_->state;
+  const std::string extension = normalize_extension(spec.extension);
+  if (!is_valid_extension(extension)) {
+    return cache::CacheError::InvalidArgument;
+  }
+
+  std::lock_guard<std::mutex> lock(state->mutex);
+
+  std::error_code error;
+  std::filesystem::create_directories(state->root / "tmp", error);
+  if (error) {
+    return cache::CacheError::Io;
+  }
+
+  const std::string suffix = unique_suffix();
+  const auto temporary =
+      state->root / "tmp" / (suffix + "." + extension + ".part");
+  // 合成 key 只用于读写引用计数；计数归零时 map 项会被删除。
+  const std::string canonical = "transient|" + suffix;
+  cache_detail::acquire_writer_locked(*state, canonical);
+
+  auto object = std::make_shared<cache_detail::ObjectImpl>();
+  object->state = state;
+  object->canonical_key = canonical;
+  object->extension = extension;
+  object->metadata.content_type = spec.content_type;
+  object->temporary_path = temporary;
+  object->transient = true;
+  object->writer = true;
+  // 临时对象独占一个失效标志，不能放进 state->closed（那张表不清理）。
+  object->closed_flag = std::make_shared<std::atomic<bool>>(false);
+
+  return std::unique_ptr<cache::ICacheObject>(
+      new cache::StoredImageCacheObject(std::move(object)));
+}
+
 } // namespace tagimg

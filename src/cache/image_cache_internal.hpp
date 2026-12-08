@@ -60,6 +60,9 @@ struct ObjectImpl {
   std::filesystem::path final_path;
   std::filesystem::path temporary_path;
 
+  // 未入库对象：commit() 只固化内容，文件始终留在 temporary_path，
+  // 最后一个引用释放时删除。
+  bool transient = false;
   // find() 得到的只读句柄。
   bool from_find = false;
   // create() 得到的写句柄；写引用由句柄持有，commit() 或析构时归还。
