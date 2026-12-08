@@ -10,7 +10,6 @@
 #include <vector>
 
 #include "cache/image_cache_keys.hpp"
-#include "cache/image_cache_object.hpp"
 #include "cache/image_cache_store.hpp"
 #include "common/uuid.hpp"
 #include "image/image_metadata.hpp"
@@ -204,16 +203,36 @@ ScanJob::scan_content(JobContext &context) {
     return JobError::ImageTooLarge;
   }
 
-  // 重扫时优先把下载内容直接写入源缓存；初次扫描没有 image_id，仍用临时文件。
-  std::shared_ptr<StoredImageCacheObject> source_cache;
+  // 重扫时优先使用源缓存：先 find，未命中再 create 并把下载内容直接写进去。
+  // 初次扫描没有 image_id，仍用临时文件。
+  std::shared_ptr<cache::ICacheObject> source_cache;
+  std::unique_ptr<io::IByteWriter> source_writer;
+  bool cache_hit = false;
   if (image_id_ && context.image_cache && context.image_cache->enabled()) {
-    auto created =
-        context.image_cache->create(make_source_cache_key(*image_id_));
-    if (created) {
-      source_cache = std::make_shared<StoredImageCacheObject>(std::move(*created));
+    const auto key = make_source_cache_key(*image_id_);
+    auto found = context.image_cache->find(key);
+    if (!found) {
+      std::cerr << "scan job: source cache find failed: "
+                << cache::to_string(found.error()) << '\n';
+    } else if (*found) {
+      source_cache = std::shared_ptr<cache::ICacheObject>(std::move(*found));
+      cache_hit = true;
     } else {
-      std::cerr << "scan job: source cache create failed: "
-                << to_string(created.error()) << '\n';
+      auto created = context.image_cache->create(key);
+      if (!created) {
+        std::cerr << "scan job: source cache create failed: "
+                  << cache::to_string(created.error()) << '\n';
+      } else {
+        auto opened = (*created)->open_write();
+        if (!opened) {
+          std::cerr << "scan job: source cache open_write failed: "
+                    << cache::to_string(opened.error()) << '\n';
+        } else {
+          source_cache =
+              std::shared_ptr<cache::ICacheObject>(std::move(*created));
+          source_writer = std::move(*opened);
+        }
+      }
     }
   }
 
@@ -233,80 +252,147 @@ ScanJob::scan_content(JobContext &context) {
 
   std::array<std::byte, kReadBufferSize> buffer{};
   std::uint64_t bytes = 0;
-  while (true) {
-    auto chunk = (*stream)->read(buffer);
-    if (!chunk) {
-      return map_stream_error(chunk.error());
-    }
-    if (*chunk == 0) {
-      break;
-    }
-    if (source_cache) {
-      auto &out = source_cache->write();
-      out.write(reinterpret_cast<const char *>(buffer.data()),
-                static_cast<std::streamsize>(*chunk));
-      if (!out.good()) {
-        return JobError::FileError;
+
+  // 缓存命中时不用再下载：直接按已落盘的内容走三次读流。
+  if (!cache_hit) {
+    while (true) {
+      auto chunk = (*stream)->read(buffer);
+      if (!chunk) {
+        return map_stream_error(chunk.error());
       }
-    } else {
-      auto written =
-          file->write(std::span<const std::byte>(buffer.data(), *chunk));
-      if (!written) {
-        return JobError::FileError;
+      if (*chunk == 0) {
+        break;
+      }
+      if (source_writer) {
+        auto written = source_writer->write(
+            std::span<const std::byte>(buffer.data(), *chunk));
+        if (!written) {
+          return JobError::FileError;
+        }
+      } else {
+        auto written =
+            file->write(std::span<const std::byte>(buffer.data(), *chunk));
+        if (!written) {
+          return JobError::FileError;
+        }
+      }
+      bytes += *chunk;
+
+      if (!probed) {
+        const std::size_t remaining = kReadBufferSize - prefix.size();
+        const std::size_t take = std::min(*chunk, remaining);
+        prefix.insert(prefix.end(), buffer.begin(), buffer.begin() + take);
+        if (prefix.size() >= kReadBufferSize) {
+          auto supported = probe_supported_image(prefix);
+          if (!supported) {
+            return map_metadata_error(supported.error());
+          }
+          if (!*supported) {
+            return JobError::NotImage;
+          }
+          probed = true;
+          prefix.clear();
+          prefix.shrink_to_fit();
+        }
       }
     }
-    bytes += *chunk;
 
     if (!probed) {
-      const std::size_t remaining = kReadBufferSize - prefix.size();
-      const std::size_t take = std::min(*chunk, remaining);
-      prefix.insert(prefix.end(), buffer.begin(), buffer.begin() + take);
-      if (prefix.size() >= kReadBufferSize) {
-        auto supported = probe_supported_image(prefix);
-        if (!supported) {
-          return map_metadata_error(supported.error());
-        }
-        if (!*supported) {
-          return JobError::NotImage;
-        }
-        probed = true;
-        prefix.clear();
-        prefix.shrink_to_fit();
+      auto supported = probe_supported_image(prefix);
+      if (!supported) {
+        return map_metadata_error(supported.error());
+      }
+      if (!*supported) {
+        return JobError::NotImage;
       }
     }
-  }
 
-  if (!probed) {
-    auto supported = probe_supported_image(prefix);
-    if (!supported) {
-      return map_metadata_error(supported.error());
+    // 下载完整：结束写流，让本对象转入只读、可被 open_read() 读取。
+    if (source_cache) {
+      auto finished = source_writer->finish();
+      source_writer.reset();
+      if (!finished) {
+        return JobError::FileError;
+      }
     }
-    if (!*supported) {
-      return JobError::NotImage;
-    }
-  }
-
-  std::filesystem::path read_path;
-  if (source_cache) {
-    const auto flushed = source_cache->flush();
-    if (!flushed) {
-      return JobError::FileError;
-    }
-    read_path = source_cache->temporary_path();
   } else {
-    auto closed = file->close();
-    if (!closed) {
+    bytes = source_cache->size();
+  }
+
+  ScanResult result;
+  result.entity_id = entity_id_;
+  result.bytes = bytes;
+
+  if (source_cache) {
+    // 同一个对象连开三次读流：元数据、Tagger、Embedder，都不重复下载。
+    auto meta_stream = source_cache->open_read();
+    if (!meta_stream) {
+      std::cerr << "scan job: source cache open_read failed: "
+                << cache::to_string(meta_stream.error()) << '\n';
       return JobError::FileError;
     }
-    read_path = file->path();
+    auto metadata = read_image_metadata(**meta_stream);
+    if (!metadata) {
+      return map_metadata_error(metadata.error());
+    }
+    meta_stream->reset();
+
+    if (metadata->mime_type && !cache_hit) {
+      cache::CacheMetadata cache_metadata;
+      cache_metadata.content_type = *metadata->mime_type;
+      auto applied = source_cache->set_metadata(std::move(cache_metadata));
+      if (!applied) {
+        std::cerr << "scan job: source cache set_metadata failed: "
+                  << cache::to_string(applied.error()) << '\n';
+      }
+    }
+
+    const auto size = source_cache->size();
+
+    auto tag_stream = source_cache->open_read();
+    if (!tag_stream) {
+      std::cerr << "scan job: source cache open_read failed: "
+                << cache::to_string(tag_stream.error()) << '\n';
+      return JobError::FileError;
+    }
+    auto tags = context.tagger.get().tag_stream(**tag_stream, size);
+    if (!tags) {
+      return map_tagger_error(tags.error());
+    }
+    tag_stream->reset();
+
+    auto embed_stream = source_cache->open_read();
+    if (!embed_stream) {
+      std::cerr << "scan job: source cache open_read failed: "
+                << cache::to_string(embed_stream.error()) << '\n';
+      return JobError::FileError;
+    }
+    auto embedding = context.embedder.get().embed_stream(**embed_stream, size);
+    if (!embedding) {
+      // CLIP 向量是入库前置条件，缺失直接让整单失败。
+      return map_embedder_error(embedding.error());
+    }
+    embed_stream->reset();
+
+    result.tags = std::move(*tags);
+    result.metadata = std::move(*metadata);
+    // 事务成功后由 finalize_rescan_cache 统一 commit。
+    result.source_cache = std::move(source_cache);
+    if (embedding) {
+      result.embedding = std::move(embedding->values);
+    }
+    return result;
   }
+
+  auto closed = file->close();
+  if (!closed) {
+    return JobError::FileError;
+  }
+  const std::filesystem::path read_path = file->path();
 
   auto metadata = read_image_metadata(read_path);
   if (!metadata) {
     return map_metadata_error(metadata.error());
-  }
-  if (source_cache && metadata->mime_type) {
-    source_cache->set_content_type(*metadata->mime_type);
   }
 
   auto tags = context.tagger.get().tag_file(read_path);
@@ -321,12 +407,8 @@ ScanJob::scan_content(JobContext &context) {
     return map_embedder_error(embedding.error());
   }
 
-  ScanResult result;
-  result.entity_id = entity_id_;
-  result.bytes = bytes;
   result.tags = std::move(*tags);
   result.metadata = std::move(*metadata);
-  result.source_cache = std::move(source_cache);
   if (embedding) {
     result.embedding = std::move(embedding->values);
   }

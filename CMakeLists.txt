@@ -54,6 +54,7 @@ target_include_directories(tagimg_ai PUBLIC
 target_link_libraries(tagimg_ai PUBLIC
     Drogon::Drogon
     nlohmann_json::nlohmann_json
+    tagimg_io
 )
 
 add_executable(tagimg_tag_smoke
@@ -146,6 +147,7 @@ target_link_libraries(tagimg_db PUBLIC
 
 add_library(tagimg_io STATIC
     src/io/byte_stream.cpp
+    src/io/http_upload.cpp
     src/io/temp_file.cpp
 )
 target_include_directories(tagimg_io PUBLIC
@@ -194,6 +196,7 @@ target_link_libraries(tagimg_cache PUBLIC
     tagimg_common
     tagimg_config
     tagimg_image
+    tagimg_io
     SOCI::Core
     SOCI::SQLite3
     # SOCI 的组件配置在 SQLite::SQLite3 已存在时不会把它追加进
@@ -320,6 +323,13 @@ add_executable(tagimg_cache_smoke
 target_link_libraries(tagimg_cache_smoke PRIVATE
     tagimg_cache
     tagimg_config
+)
+
+add_executable(tagimg_http_upload_smoke
+    tools/http_upload_smoke.cpp
+)
+target_link_libraries(tagimg_http_upload_smoke PRIVATE
+    tagimg_io
 )
 
 add_executable(tagimg_queued_body_reader_smoke

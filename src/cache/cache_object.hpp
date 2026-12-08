@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
+#include <string>
 #include <string_view>
 
 #include "common/result.hpp"
@@ -8,39 +10,21 @@
 
 namespace tagimg::cache {
 
-// 通用缓存对象接口。
+// 缓存对象层的错误。
 //
-// 一个 ICacheObject 代表「已经按 key 定位好的、不透明的一块字节」。
-// 按 key 查找对象不在这一层：由具体实现提供入口（例如图片缓存由
-// ImageCacheStore 返回该对象），这里只描述拿到对象之后能做什么。
-//
-// 读写一律借用 io::IByteReader / io::IByteWriter：
-//   - 读：open_read() 拿到读流，循环 read() 到 EOF（0 字节）。
-//   - 写：open_write() 拿到写流，循环 write() 后调用 finish() 提交。
-//   - 提交就是 io::IByteWriter::finish()，没有额外的 commit 方法。
-//
-// 可见性契约：写流 finish() 成功之前，内容对新的 open_read() 不可见；
-// finish() 成功后立即可见。finish() 失败、或未 finish() 就析构写流，
-// 视为放弃本次写入，不会留下半成品。
-//
-// 并发契约：同一对象上允许多个读流并存；也允许写流与读流并存，
-// 在途读流继续读旧内容，新 open_read() 在提交前仍看到旧内容；
-// 允许多个写流并存，后 finish() 者胜，先提交的内容被覆盖，两者都成功。
-// 不保证读写互斥，调用方不要依赖「有写流时读流会阻塞」。
-//
-// 错误分层：对象层失败用 CacheError；读流/写流内部的失败仍用
-// io::ByteIoError，由实现负责映射（如底层设备错误 → Io）。
-
+// 对象已经按 key 定位好，因此这里没有「key 不存在」以外的查找错误；
+// 底层数据库、文件系统、配额等仓库级失败一律归入 Io，由调用方日志前缀
+// 区分阶段。
 enum class CacheError {
-  // 参数非法（例如 key 为空或格式不被实现接受）。
+  // 参数非法，或对状态不符的对象调用了该操作。
   InvalidArgument,
-  // 对象存在，但还没有任何已提交内容。
+  // 对象尚未有可读内容。
   NotFound,
-  // 底层存储失败（磁盘错误、权限不足、索引损坏等）。
+  // 仓库层失败：数据库、文件系统、配额等。
   Io,
-  // 操作被中止（例如上层取消、服务关闭）。
+  // 操作被取消。
   Aborted,
-  // 对象已被 remove()，或底层资源已关闭/失效。
+  // 对象已失效（被删除、句柄已关闭、写入被放弃等）。
   Closed,
 };
 
@@ -61,11 +45,36 @@ to_string(CacheError error) noexcept {
   return "Unknown";
 }
 
-// 缓存对象句柄。只允许通过实现类创建（protected 构造）。
+// 提交结果。SkippedOverLimit 表示内容超出配额、没有入库。
+enum class CacheCommit {
+  Committed,
+  SkippedOverLimit,
+};
+
+// 缓存对象携带的元数据。写入发生在 commit() 之前，随对象一起入库。
+struct CacheMetadata {
+  // 内容的 MIME 类型；为空时由实现按扩展名推断。
+  std::string content_type;
+};
+
+// 一个按 key 定位好的不透明字节对象。
 //
-// 生命周期：句柄本身不持有内容，只表示「这个 key 对应的对象槽位」。
-// 句柄在 remove() 之后失效：后续 open_read() / open_write() / remove()
-// 都返回 Closed，想继续使用必须回到上层重新按 key 定位对象。
+// 读取：open_read() 得到流，循环 read() 直到返回 0。
+// 写入：open_write() 得到流，循环 write()，再 finish() 表示字节写完；
+//       最后 commit() 把内容入库。
+//
+// 可见性以 commit() 为界：
+// - finish() 之后本句柄可以 open_read() 读到自己刚写入的内容，
+//   但 find() 还查不到；
+// - commit() 返回 Committed 后 find() 才能看到；
+// - commit() 返回 SkippedOverLimit 时暂存内容被丢弃，之后读写都是 Closed。
+//
+// remove() 之后对象立即失效：在途读流 read() 返回
+// io::ByteIoError::Closed，在途写流 write()/finish() 也返回 Closed，
+// 且不会让对象复活。remove() 是幂等的。
+//
+// 允许多个读流并存。同一对象同时最多一个写流；finish() 之后对象转只读。
+// 对象层错误用 CacheError，流层错误用 io::ByteIoError。
 class ICacheObject {
 public:
   virtual ~ICacheObject() = default;
@@ -75,24 +84,30 @@ public:
   ICacheObject(ICacheObject &&) = delete;
   ICacheObject &operator=(ICacheObject &&) = delete;
 
-  // 打开一个新的读流，调用方独占其所有权。
-  //
-  // 对象从未提交过内容时返回 NotFound（而不是给一个立即 EOF 的空流），
-  // 以便调用方区分「没有缓存」和「缓存了 0 字节」。
+  // 打开读流。还没有可读内容时返回 NotFound。
   [[nodiscard]] virtual Result<std::unique_ptr<io::IByteReader>, CacheError>
   open_read() = 0;
 
-  // 打开一个新的写流，调用方独占其所有权。
-  //
-  // 写入在 finish() 前对读方不可见；旧内容在 finish() 成功后才被替换。
-  // 对象已被 remove() 时返回 Closed。
+  // 打开写流。只读对象、已 finish 的对象、已有写流在写时返回
+  // InvalidArgument；对象已失效返回 Closed。
   [[nodiscard]] virtual Result<std::unique_ptr<io::IByteWriter>, CacheError>
   open_write() = 0;
 
-  // 删除对象内容并让当前句柄失效。幂等：对象本来就没有内容也算成功。
-  //
-  // 删除后在途读流的 read() 返回 io::ByteIoError::Closed；
-  // 在途写流的 write() / finish() 返回 Closed，且不会让对象复活。
+  // 把已 finish 的内容提交入库。未 finish 时返回 InvalidArgument，
+  // 已提交时幂等返回 Committed。
+  [[nodiscard]] virtual Result<CacheCommit, CacheError> commit() = 0;
+
+  // 写入元数据；commit() 之后返回 InvalidArgument。
+  [[nodiscard]] virtual Result<void, CacheError>
+  set_metadata(CacheMetadata metadata) = 0;
+
+  // 读取元数据。
+  [[nodiscard]] virtual Result<CacheMetadata, CacheError> metadata() const = 0;
+
+  // 当前内容字节数；没有内容时为 0。
+  [[nodiscard]] virtual std::uint64_t size() const noexcept = 0;
+
+  // 删除对象及其内容。幂等；删除后所有读写流与句柄都失效。
   [[nodiscard]] virtual Result<void, CacheError> remove() = 0;
 
 protected:

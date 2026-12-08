@@ -4,7 +4,8 @@
 #include <memory>
 #include <optional>
 
-#include "cache/image_cache_object.hpp"
+#include "cache/cache_object.hpp"
+#include "cache/image_cache_key.hpp"
 #include "common/config.hpp"
 #include "common/result.hpp"
 
@@ -15,7 +16,7 @@ class ImageCacheStore {
 public:
   // base_dir 用于解析相对的 config.directory；正常由 load_config
   // 解析成绝对路径。
-  static Result<ImageCacheStore, ImageCacheError>
+  static Result<ImageCacheStore, cache::CacheError>
   open(const ImageCacheConfig &config, const std::filesystem::path &base_dir);
 
   ~ImageCacheStore();
@@ -27,12 +28,13 @@ public:
 
   [[nodiscard]] bool enabled() const noexcept;
 
-  // 未命中返回空 optional；命中时已经刷新 last_hit 并持有读引用。
-  [[nodiscard]] Result<std::optional<StoredImageCacheObject>, ImageCacheError>
+  // 未命中返回空指针；命中时已经刷新 last_hit 并持有读引用。
+  [[nodiscard]] Result<std::unique_ptr<cache::ICacheObject>, cache::CacheError>
   find(const ImageCacheKey &key);
 
-  // 总是返回可写对象；commit() 时才决定是否真正入库。
-  [[nodiscard]] Result<StoredImageCacheObject, ImageCacheError>
+  // 总是返回可写对象（缓存禁用时返回 Closed）；commit() 时才决定是否
+  // 真正入库。
+  [[nodiscard]] Result<std::unique_ptr<cache::ICacheObject>, cache::CacheError>
   create(const ImageCacheKey &key);
 
 private:

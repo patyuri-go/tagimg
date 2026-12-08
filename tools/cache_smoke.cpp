@@ -1,32 +1,36 @@
 // 图片缓存层 smoke：不依赖数据库、sidecar 或网络。
 //
-// 覆盖：未命中、写入/提交/读取、未提交清理、优先级淘汰、LRU 刷新、
-// 占用中跳过、超上限放弃、自愈、启动对账、并发写同一 key、禁用仓库、
-// flush/pin/remove、源/变体 key 构造。
+// 覆盖：未命中、写入/提交/读取、双轨可见性、未提交清理、写流状态机、
+// 优先级淘汰、LRU 刷新、占用中跳过、超上限放弃、自愈、启动对账、
+// 并发写同一 key、禁用仓库、remove 失效语义、源/变体 key 构造。
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <iterator>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include <unistd.h>
 
+#include "cache/cache_object.hpp"
 #include "cache/image_cache_keys.hpp"
 #include "cache/image_cache_store.hpp"
 #include "common/image_size.hpp"
-#include "image/image_processor.hpp"
+#include "io/byte_io.hpp"
 
 namespace {
 
-using tagimg::ImageCacheCommit;
 using tagimg::ImageCacheConfig;
 using tagimg::ImageCacheKey;
 using tagimg::ImageCacheStore;
 using tagimg::ImageSizePreset;
+using tagimg::cache::CacheCommit;
+using tagimg::cache::CacheError;
+using tagimg::cache::ICacheObject;
 
 int g_failures = 0;
 
@@ -77,54 +81,104 @@ ImageCacheKey make_key(std::string image_id, ImageSizePreset preset,
 }
 
 bool write_payload(ImageCacheStore &store, const ImageCacheKey &key,
-                   const std::string &payload, ImageCacheCommit *outcome) {
+                   const std::string &payload, CacheCommit *outcome) {
   auto created = store.create(key);
-  if (created.has_error()) {
-    std::cerr << "create failed: " << tagimg::to_string(created.error())
+  if (!created) {
+    std::cerr << "create failed: " << tagimg::cache::to_string(created.error())
               << '\n';
     return false;
   }
-  auto object = std::move(created.value());
-  object.write().write(payload.data(),
-                       static_cast<std::streamsize>(payload.size()));
-  if (!object.write()) {
-    std::cerr << "write stream failed\n";
+  auto object = std::move(*created);
+  auto writer = object->open_write();
+  if (!writer) {
+    std::cerr << "open_write failed: "
+              << tagimg::cache::to_string(writer.error()) << '\n';
     return false;
   }
-  auto committed = object.commit();
-  if (committed.has_error()) {
-    std::cerr << "commit failed: " << tagimg::to_string(committed.error())
+  if (!payload.empty()) {
+    auto written = (*writer)->write(std::span<const std::byte>(
+        reinterpret_cast<const std::byte *>(payload.data()), payload.size()));
+    if (!written) {
+      std::cerr << "write failed: " << tagimg::io::to_string(written.error())
+                << '\n';
+      return false;
+    }
+  }
+  auto finished = (*writer)->finish();
+  if (!finished) {
+    std::cerr << "finish failed: " << tagimg::io::to_string(finished.error())
               << '\n';
+    return false;
+  }
+  auto committed = object->commit();
+  if (!committed) {
+    std::cerr << "commit failed: "
+              << tagimg::cache::to_string(committed.error()) << '\n';
     return false;
   }
   if (outcome != nullptr) {
-    *outcome = committed.value();
+    *outcome = *committed;
   }
   return true;
 }
 
 bool exists(ImageCacheStore &store, const ImageCacheKey &key) {
   auto found = store.find(key);
-  return found.has_value() && found->has_value();
+  return found && *found != nullptr;
 }
 
-bool read_all(tagimg::StoredImageCacheObject &object, std::string &output) {
-  output.assign(std::istreambuf_iterator<char>(object.read()),
-                std::istreambuf_iterator<char>());
-  return object.read().good() || object.read().eof();
+bool read_all(ICacheObject &object, std::string &output) {
+  auto opened = object.open_read();
+  if (!opened) {
+    return false;
+  }
+  output.clear();
+  std::vector<std::byte> buffer(4096);
+  for (;;) {
+    auto read = (*opened)->read(buffer);
+    if (!read) {
+      return false;
+    }
+    if (*read == 0) {
+      return true;
+    }
+    output.append(reinterpret_cast<const char *>(buffer.data()), *read);
+  }
 }
 
-std::size_t count_part_files(const std::filesystem::path &root) {
+std::size_t count_files(const std::filesystem::path &root,
+                        std::string_view extension) {
   std::size_t count = 0;
   std::error_code error;
   for (auto it = std::filesystem::recursive_directory_iterator(root, error);
        !error && it != std::filesystem::recursive_directory_iterator();
        it.increment(error)) {
-    if (it->is_regular_file() && it->path().extension() == ".part") {
+    if (it->is_regular_file() && it->path().extension() == extension) {
       ++count;
     }
   }
   return count;
+}
+
+// 缓存目录里的正式内容文件（排除索引库与 .part 暂存）。
+std::vector<std::filesystem::path>
+cached_files(const std::filesystem::path &root) {
+  std::vector<std::filesystem::path> files;
+  std::error_code error;
+  for (auto it = std::filesystem::recursive_directory_iterator(root, error);
+       !error && it != std::filesystem::recursive_directory_iterator();
+       it.increment(error)) {
+    if (!it->is_regular_file()) {
+      continue;
+    }
+    const auto name = it->path().filename().string();
+    if (it->path().extension() == ".part" ||
+        name.rfind("index.sqlite3", 0) == 0) {
+      continue;
+    }
+    files.push_back(it->path());
+  }
+  return files;
 }
 
 bool test_miss() {
@@ -133,10 +187,10 @@ bool test_miss() {
     auto opened =
         ImageCacheStore::open(make_config(root, 0), root.parent_path());
     CHECK(opened.has_value());
-    auto store = std::move(opened.value());
+    auto store = std::move(*opened);
     auto found = store.find(make_key("img-miss", ImageSizePreset::Thumb));
     CHECK(found.has_value());
-    CHECK(!found->has_value());
+    CHECK(*found == nullptr);
   }
   std::filesystem::remove_all(root);
   return true;
@@ -148,27 +202,95 @@ bool test_write_commit_read() {
     auto opened =
         ImageCacheStore::open(make_config(root, 0), root.parent_path());
     CHECK(opened.has_value());
-    auto store = std::move(opened.value());
+    auto store = std::move(*opened);
 
     const std::string payload = "hello cache";
     const auto key =
         make_key("img-write", ImageSizePreset::Small, "avif", "image/avif");
-    ImageCacheCommit outcome = ImageCacheCommit::SkippedOverLimit;
-    CHECK(write_payload(store, key, payload, &outcome));
-    CHECK(outcome == ImageCacheCommit::Committed);
+    auto created = store.create(key);
+    CHECK(created.has_value());
+    auto object = std::move(*created);
+
+    auto writer = object->open_write();
+    CHECK(writer.has_value());
+    auto written = (*writer)->write(std::span<const std::byte>(
+        reinterpret_cast<const std::byte *>(payload.data()), payload.size()));
+    CHECK(written.has_value());
+    CHECK(*written == payload.size());
+    CHECK((*writer)->finish().has_value());
+
+    // finish 之后、commit 之前：本句柄可读，find 还看不到。
+    CHECK(object->size() == payload.size());
+    std::string pending;
+    CHECK(read_all(*object, pending));
+    CHECK(pending == payload);
+    auto early = store.find(key);
+    CHECK(early.has_value());
+    CHECK(*early == nullptr);
+
+    // finish 后对象转只读。
+    CHECK(object->open_write().error() == CacheError::InvalidArgument);
+    CHECK(object->set_metadata(tagimg::cache::CacheMetadata{"image/avif"})
+              .has_value());
+
+    auto committed = object->commit();
+    CHECK(committed.has_value());
+    CHECK(*committed == CacheCommit::Committed);
+    // commit 幂等。
+    CHECK(object->commit().has_value());
+    CHECK(*object->commit() == CacheCommit::Committed);
 
     auto found = store.find(key);
     CHECK(found.has_value());
-    CHECK(found->has_value());
-    auto &object = **found;
-    CHECK(object.readable());
-    CHECK(!object.writable());
-    CHECK(object.content_type() == "image/avif");
-    CHECK(object.size() == payload.size());
+    CHECK(*found != nullptr);
+    auto &hittable = **found;
+    CHECK(hittable.size() == payload.size());
+    auto metadata = hittable.metadata();
+    CHECK(metadata.has_value());
+    CHECK(metadata->content_type == "image/avif");
     std::string read_back;
-    CHECK(read_all(object, read_back));
+    CHECK(read_all(hittable, read_back));
     CHECK(read_back == payload);
-    CHECK(std::filesystem::exists(object.file_path()));
+  }
+  std::filesystem::remove_all(root);
+  return true;
+}
+
+bool test_write_state_machine() {
+  const auto root = make_root("state");
+  {
+    auto opened =
+        ImageCacheStore::open(make_config(root, 0), root.parent_path());
+    CHECK(opened.has_value());
+    auto store = std::move(*opened);
+    const auto key = make_key("img-state", ImageSizePreset::Thumb);
+
+    auto created = store.create(key);
+    CHECK(created.has_value());
+    auto object = std::move(*created);
+
+    // 未 finish 就 commit 非法，且不破坏现场。
+    CHECK(object->commit().error() == CacheError::InvalidArgument);
+    CHECK(object->open_read().error() == CacheError::NotFound);
+
+    auto writer = object->open_write();
+    CHECK(writer.has_value());
+    // 同一对象只允许一个写流。
+    CHECK(object->open_write().error() == CacheError::InvalidArgument);
+
+    CHECK((*writer)->write(std::span<const std::byte>()).has_value());
+    CHECK((*writer)->finish().has_value());
+    // finish 幂等。
+    CHECK((*writer)->finish().has_value());
+    // finish 之后再写非法。
+    const std::byte one{1};
+    CHECK((*writer)->write(std::span<const std::byte>(&one, 1)).error() ==
+          tagimg::io::ByteIoError::InvalidArgument);
+    *writer = nullptr;
+
+    // 提交空内容也可以；size 为 0。
+    CHECK(object->size() == 0);
+    CHECK(object->commit().has_value());
   }
   std::filesystem::remove_all(root);
   return true;
@@ -180,17 +302,78 @@ bool test_abort_cleanup() {
     auto opened =
         ImageCacheStore::open(make_config(root, 0), root.parent_path());
     CHECK(opened.has_value());
-    auto store = std::move(opened.value());
+    auto store = std::move(*opened);
     const auto key = make_key("img-abort", ImageSizePreset::Thumb);
     {
       auto created = store.create(key);
       CHECK(created.has_value());
-      auto object = std::move(created.value());
-      object.write().write("partial", 7);
-      CHECK(object.writable());
+      auto object = std::move(*created);
+      auto writer = object->open_write();
+      CHECK(writer.has_value());
+      const std::string partial = "partial";
+      CHECK((*writer)
+                ->write(std::span<const std::byte>(
+                    reinterpret_cast<const std::byte *>(partial.data()),
+                    partial.size()))
+                .has_value());
+      // 未 finish 直接析构 => 中止。
     }
     CHECK(!exists(store, key));
-    CHECK(count_part_files(root) == 0);
+    CHECK(count_files(root, ".part") == 0);
+  }
+  std::filesystem::remove_all(root);
+  return true;
+}
+
+bool test_oversize_skip() {
+  const auto root = make_root("oversize");
+  {
+    auto opened =
+        ImageCacheStore::open(make_config(root, 64), root.parent_path());
+    CHECK(opened.has_value());
+    auto store = std::move(*opened);
+    const auto key = make_key("img-big", ImageSizePreset::Regular);
+    CacheCommit outcome = CacheCommit::Committed;
+    CHECK(write_payload(store, key, std::string(65, 'x'), &outcome));
+    CHECK(outcome == CacheCommit::SkippedOverLimit);
+    CHECK(!exists(store, key));
+    CHECK(count_files(root, ".part") == 0);
+    CHECK(cached_files(root).empty());
+  }
+  std::filesystem::remove_all(root);
+  return true;
+}
+
+// SkippedOverLimit 之后该句柄读写都应该是 Closed。
+bool test_skip_closes_handle() {
+  const auto root = make_root("skipclosed");
+  {
+    auto opened =
+        ImageCacheStore::open(make_config(root, 8), root.parent_path());
+    CHECK(opened.has_value());
+    auto store = std::move(*opened);
+    const auto key = make_key("img-skip", ImageSizePreset::Regular);
+
+    auto created = store.create(key);
+    CHECK(created.has_value());
+    auto object = std::move(*created);
+    auto writer = object->open_write();
+    CHECK(writer.has_value());
+    const std::string payload(9, 'x');
+    CHECK((*writer)
+              ->write(std::span<const std::byte>(
+                  reinterpret_cast<const std::byte *>(payload.data()),
+                  payload.size()))
+              .has_value());
+    CHECK((*writer)->finish().has_value());
+    auto committed = object->commit();
+    CHECK(committed.has_value());
+    CHECK(*committed == CacheCommit::SkippedOverLimit);
+
+    CHECK(object->open_read().error() == CacheError::Closed);
+    CHECK(object->open_write().error() == CacheError::Closed);
+    CHECK(object->metadata().error() == CacheError::Closed);
+    CHECK(count_files(root, ".part") == 0);
   }
   std::filesystem::remove_all(root);
   return true;
@@ -202,7 +385,7 @@ bool test_eviction_priority() {
     auto opened =
         ImageCacheStore::open(make_config(root, 30), root.parent_path());
     CHECK(opened.has_value());
-    auto store = std::move(opened.value());
+    auto store = std::move(*opened);
 
     const auto mini = make_key("img-mini", ImageSizePreset::Mini);
     const auto thumb = make_key("img-thumb", ImageSizePreset::Thumb);
@@ -245,7 +428,7 @@ bool test_last_hit_lru() {
     auto opened =
         ImageCacheStore::open(make_config(root, 20), root.parent_path());
     CHECK(opened.has_value());
-    auto store = std::move(opened.value());
+    auto store = std::move(*opened);
 
     const auto a = make_key("img-a", ImageSizePreset::Thumb);
     const auto b = make_key("img-b", ImageSizePreset::Thumb);
@@ -272,7 +455,7 @@ bool test_skip_in_use() {
     auto opened =
         ImageCacheStore::open(make_config(root, 20), root.parent_path());
     CHECK(opened.has_value());
-    auto store = std::move(opened.value());
+    auto store = std::move(*opened);
 
     const auto held = make_key("img-held", ImageSizePreset::Original);
     const auto other = make_key("img-other", ImageSizePreset::Thumb);
@@ -280,32 +463,15 @@ bool test_skip_in_use() {
     CHECK(write_payload(store, held, "0123456789", nullptr));
     CHECK(write_payload(store, other, "0123456789", nullptr));
 
+    // find 持有读引用，淘汰时必须跳过它。
     auto held_object = store.find(held);
     CHECK(held_object.has_value());
-    CHECK(held_object->has_value());
+    CHECK(*held_object != nullptr);
 
     CHECK(write_payload(store, fresh, "0123456789", nullptr));
     CHECK(exists(store, held));
     CHECK(!exists(store, other));
     CHECK(exists(store, fresh));
-  }
-  std::filesystem::remove_all(root);
-  return true;
-}
-
-bool test_oversize_skip() {
-  const auto root = make_root("oversize");
-  {
-    auto opened =
-        ImageCacheStore::open(make_config(root, 64), root.parent_path());
-    CHECK(opened.has_value());
-    auto store = std::move(opened.value());
-    const auto key = make_key("img-big", ImageSizePreset::Regular);
-    ImageCacheCommit outcome = ImageCacheCommit::Committed;
-    CHECK(write_payload(store, key, std::string(65, 'x'), &outcome));
-    CHECK(outcome == ImageCacheCommit::SkippedOverLimit);
-    CHECK(!exists(store, key));
-    CHECK(count_part_files(root) == 0);
   }
   std::filesystem::remove_all(root);
   return true;
@@ -317,31 +483,27 @@ bool test_self_heal() {
     auto opened =
         ImageCacheStore::open(make_config(root, 0), root.parent_path());
     CHECK(opened.has_value());
-    auto store = std::move(opened.value());
+    auto store = std::move(*opened);
     const auto key = make_key("img-heal", ImageSizePreset::Thumb);
     CHECK(write_payload(store, key, "0123456789", nullptr));
 
-    std::filesystem::path path;
-    {
-      auto found = store.find(key);
-      CHECK(found.has_value());
-      CHECK(found->has_value());
-      path = (*found)->file_path();
-    }
+    auto files = cached_files(root);
+    CHECK(files.size() == 1);
+    const auto path = files.front();
     CHECK(std::filesystem::exists(path));
 
+    // 文件被外部删除：find 应视为未命中。
     std::filesystem::remove(path);
     CHECK(!exists(store, key));
 
     CHECK(write_payload(store, key, "0123456789", nullptr));
+    files = cached_files(root);
+    CHECK(files.size() == 1);
+    CHECK(std::filesystem::exists(files.front()));
+
+    // 文件内容被截断：大小不符，同样视为未命中并自愈。
     {
-      auto found = store.find(key);
-      CHECK(found.has_value());
-      CHECK(found->has_value());
-      path = (*found)->file_path();
-    }
-    {
-      std::ofstream truncate(path, std::ios::binary | std::ios::trunc);
+      std::ofstream truncate(files.front(), std::ios::binary | std::ios::trunc);
       truncate.write("abc", 3);
     }
     CHECK(!exists(store, key));
@@ -360,12 +522,11 @@ bool test_reconcile() {
     auto opened =
         ImageCacheStore::open(make_config(root, 0), root.parent_path());
     CHECK(opened.has_value());
-    auto store = std::move(opened.value());
+    auto store = std::move(*opened);
     CHECK(write_payload(store, key, "0123456789", nullptr));
-    auto found = store.find(key);
-    CHECK(found.has_value());
-    CHECK(found->has_value());
-    cached_path = (*found)->file_path();
+    auto files = cached_files(root);
+    CHECK(files.size() == 1);
+    cached_path = files.front();
   }
 
   CHECK(std::filesystem::exists(cached_path));
@@ -382,7 +543,7 @@ bool test_reconcile() {
     auto opened =
         ImageCacheStore::open(make_config(root, 0), root.parent_path());
     CHECK(opened.has_value());
-    auto store = std::move(opened.value());
+    auto store = std::move(*opened);
     CHECK(!exists(store, key));
     CHECK(!std::filesystem::exists(orphan));
     CHECK(write_payload(store, key, "rebuilt", nullptr));
@@ -398,7 +559,7 @@ bool test_concurrent_same_key() {
     auto opened =
         ImageCacheStore::open(make_config(root, 0), root.parent_path());
     CHECK(opened.has_value());
-    auto store = std::move(opened.value());
+    auto store = std::move(*opened);
     const auto key = make_key("img-concurrent", ImageSizePreset::Regular);
 
     constexpr int kThreads = 8;
@@ -411,7 +572,7 @@ bool test_concurrent_same_key() {
             "thread-" + std::to_string(thread) + std::string(256, 'x');
         for (int i = 0; i < kIterations; ++i) {
           auto found = store.find(key);
-          if (found.has_value() && found->has_value()) {
+          if (found && *found != nullptr) {
             std::string content;
             read_all(**found, content);
             continue;
@@ -426,7 +587,7 @@ bool test_concurrent_same_key() {
 
     auto found = store.find(key);
     CHECK(found.has_value());
-    CHECK(found->has_value());
+    CHECK(*found != nullptr);
     std::string content;
     CHECK(read_all(**found, content));
     CHECK(content.rfind("thread-", 0) == 0);
@@ -443,67 +604,120 @@ bool test_disabled_store() {
     config.enabled = false;
     auto opened = ImageCacheStore::open(config, root.parent_path());
     CHECK(opened.has_value());
-    auto store = std::move(opened.value());
+    auto store = std::move(*opened);
     CHECK(!store.enabled());
 
     const auto key = make_key("img-disabled", ImageSizePreset::Thumb);
     auto found = store.find(key);
     CHECK(found.has_value());
-    CHECK(!found->has_value());
+    CHECK(*found == nullptr);
 
+    // 禁用时 create 直接返回 Closed。
     auto created = store.create(key);
-    CHECK(created.has_value());
-    auto object = std::move(created.value());
-    object.write().write("partial", 7);
-    CHECK(object.flush().has_value());
-    const auto temporary = object.temporary_path();
-    CHECK(std::filesystem::exists(temporary));
-
-    auto committed = object.commit();
-    CHECK(committed.has_error());
-    CHECK(committed.error() == tagimg::ImageCacheError::NotEnabled);
-    CHECK(!std::filesystem::exists(temporary));
-    CHECK(!std::filesystem::exists(object.file_path()));
+    CHECK(!created.has_value());
+    CHECK(created.error() == CacheError::Closed);
   }
-  CHECK(count_part_files(root) == 0);
+  CHECK(count_files(root, ".part") == 0);
   std::filesystem::remove_all(root);
   return true;
 }
 
-bool test_flush_pin_remove() {
-  const auto root = make_root("flush");
+// remove 之后句柄与在途读流都失效，且 find 立刻查不到。
+bool test_remove_invalidates() {
+  const auto root = make_root("remove");
   {
     auto opened =
         ImageCacheStore::open(make_config(root, 0), root.parent_path());
     CHECK(opened.has_value());
-    auto store = std::move(opened.value());
-    const auto key = make_key("img-flush", ImageSizePreset::Regular);
-    const std::string payload = "flush-payload";
+    auto store = std::move(*opened);
+    const auto key = make_key("img-remove", ImageSizePreset::Regular);
+    const std::string payload = "remove-payload";
+    CHECK(write_payload(store, key, payload, nullptr));
+
+    auto found = store.find(key);
+    CHECK(found.has_value());
+    CHECK(*found != nullptr);
+    auto object = std::move(*found);
+
+    auto reader = object->open_read();
+    CHECK(reader.has_value());
+    std::vector<std::byte> buffer(4);
+    auto first = (*reader)->read(buffer);
+    CHECK(first.has_value());
+    CHECK(*first > 0);
+
+    CHECK(object->remove().has_value());
+    // 幂等。
+    CHECK(object->remove().has_value());
+    CHECK((*reader)->read(buffer).error() == tagimg::io::ByteIoError::Closed);
+    CHECK(object->open_read().error() == CacheError::Closed);
+    CHECK(!exists(store, key));
+    CHECK(cached_files(root).empty());
+  }
+  std::filesystem::remove_all(root);
+  return true;
+}
+
+// 已 finish 未 commit 的句柄，remove 应丢弃暂存并成功。
+bool test_remove_pending_write() {
+  const auto root = make_root("removepending");
+  {
+    auto opened =
+        ImageCacheStore::open(make_config(root, 0), root.parent_path());
+    CHECK(opened.has_value());
+    auto store = std::move(*opened);
+    const auto key = make_key("img-pending", ImageSizePreset::Thumb);
 
     auto created = store.create(key);
     CHECK(created.has_value());
-    auto object = std::move(created.value());
-    object.write().write(payload.data(),
-                         static_cast<std::streamsize>(payload.size()));
-    CHECK(object.flush().has_value());
-    {
-      std::ifstream input(object.temporary_path(), std::ios::binary);
-      CHECK(input.good());
-      std::string temp_content((std::istreambuf_iterator<char>(input)),
-                               std::istreambuf_iterator<char>());
-      CHECK(temp_content == payload);
-    }
+    auto object = std::move(*created);
+    auto writer = object->open_write();
+    CHECK(writer.has_value());
+    const std::string payload = "pending";
+    CHECK((*writer)
+              ->write(std::span<const std::byte>(
+                  reinterpret_cast<const std::byte *>(payload.data()),
+                  payload.size()))
+              .has_value());
+    CHECK((*writer)->finish().has_value());
 
-    auto committed = object.commit();
-    CHECK(committed.has_value());
-    CHECK(*committed == ImageCacheCommit::Committed);
-    CHECK(object.pin().has_value());
-    CHECK(object.readable());
-    CHECK(std::filesystem::exists(object.file_path()));
-
-    CHECK(object.remove());
-    CHECK(!std::filesystem::exists(object.file_path()));
+    CHECK(object->remove().has_value());
+    CHECK(count_files(root, ".part") == 0);
+    CHECK(cached_files(root).empty());
     CHECK(!exists(store, key));
+  }
+  std::filesystem::remove_all(root);
+  return true;
+}
+
+// remove 之后同 key 可以重新写入：失效标志要换新的一代，否则新对象
+// 一创建就处于 Closed，永远写不进去。
+bool test_recreate_after_remove() {
+  const auto root = make_root("recreate");
+  {
+    auto opened =
+        ImageCacheStore::open(make_config(root, 0), root.parent_path());
+    CHECK(opened.has_value());
+    auto store = std::move(*opened);
+    const auto key = make_key("img-recreate", ImageSizePreset::Regular);
+    CHECK(write_payload(store, key, "first", nullptr));
+    CHECK(exists(store, key));
+
+    auto found = store.find(key);
+    CHECK(found.has_value());
+    CHECK(*found != nullptr);
+    CHECK((*found)->remove().has_value());
+    CHECK(!exists(store, key));
+
+    // 重新写入必须成功，且能被 find 命中。
+    CHECK(write_payload(store, key, "second", nullptr));
+    CHECK(exists(store, key));
+    auto again = store.find(key);
+    CHECK(again.has_value());
+    CHECK(*again != nullptr);
+    std::string content;
+    CHECK(read_all(**again, content));
+    CHECK(content == "second");
   }
   std::filesystem::remove_all(root);
   return true;
@@ -536,12 +750,13 @@ bool test_key_helpers() {
 
 int main() {
   const bool ok = test_miss() && test_write_commit_read() &&
-                  test_abort_cleanup() && test_eviction_priority() &&
-                  test_last_hit_lru() && test_skip_in_use() &&
-                  test_oversize_skip() && test_self_heal() &&
-                  test_reconcile() && test_concurrent_same_key() &&
-                  test_disabled_store() && test_flush_pin_remove() &&
-                  test_key_helpers();
+                  test_write_state_machine() && test_abort_cleanup() &&
+                  test_oversize_skip() && test_skip_closes_handle() &&
+                  test_eviction_priority() && test_last_hit_lru() &&
+                  test_skip_in_use() && test_self_heal() && test_reconcile() &&
+                  test_concurrent_same_key() && test_disabled_store() &&
+                  test_remove_invalidates() && test_remove_pending_write() &&
+                  test_recreate_after_remove() && test_key_helpers();
   if (!ok || g_failures != 0) {
     std::cerr << "cache smoke failed: " << g_failures << " failure(s)\n";
     return 1;

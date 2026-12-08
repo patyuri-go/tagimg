@@ -1,6 +1,10 @@
 #include "ai/tagger.hpp"
 
+#include <algorithm>
+#include <array>
+#include <cstdint>
 #include <fstream>
+#include <optional>
 #include <stdexcept>
 #include <system_error>
 #include <utility>
@@ -49,6 +53,54 @@ bool parse_tags(const nlohmann::json &root, const char *key,
   }
   output = std::move(parsed);
   return true;
+}
+
+// 把 sidecar 的 HTTP 响应解析成 TaggingResult；与 tag_bytes 共用。
+TaggerResult parse_tag_response(int status, std::string_view body) {
+  if (status == 400) {
+    return TaggerResult::err(TaggerError::InvalidImage);
+  }
+  if (status == 413) {
+    return TaggerResult::err(TaggerError::ImageTooLarge);
+  }
+  if (status == 503) {
+    return TaggerResult::err(TaggerError::SidecarUnavailable);
+  }
+  if (status < 200 || status >= 300) {
+    return TaggerResult::err(TaggerError::HttpError);
+  }
+
+  TaggingResult result;
+  try {
+    const nlohmann::json root = nlohmann::json::parse(body.begin(), body.end());
+    if (!root.is_object() || !parse_tags(root, "general", result.general) ||
+        !parse_tags(root, "character", result.character) ||
+        !parse_tags(root, "rating", result.rating)) {
+      return TaggerResult::err(TaggerError::InvalidResponse);
+    }
+  } catch (const nlohmann::json::exception &) {
+    return TaggerResult::err(TaggerError::InvalidResponse);
+  }
+  return TaggerResult::ok(std::move(result));
+}
+
+// 上传错误映射到现有的 tagger 错误，保持调用方行为不变。
+std::optional<TaggerError> map_upload_error(io::HttpUploadError error) {
+  switch (error) {
+  case io::HttpUploadError::InvalidArgument:
+    return TaggerError::InvalidImage;
+  case io::HttpUploadError::ConnectFailed:
+    return TaggerError::SidecarUnavailable;
+  case io::HttpUploadError::Timeout:
+    return TaggerError::Timeout;
+  case io::HttpUploadError::HttpError:
+    return TaggerError::HttpError;
+  case io::HttpUploadError::ReadFailed:
+    return TaggerError::FileReadError;
+  case io::HttpUploadError::ResponseFailed:
+    return TaggerError::InvalidResponse;
+  }
+  return TaggerError::InvalidResponse;
 }
 
 } // namespace
@@ -164,33 +216,49 @@ TaggerResult WdTagger::tag_bytes(std::span<const std::byte> bytes) const {
   }
 
   const int status = static_cast<int>(response->statusCode());
-  if (status == 400) {
-    return TaggerResult::err(TaggerError::InvalidImage);
-  }
-  if (status == 413) {
+  return parse_tag_response(status, response->getBody());
+}
+
+TaggerResult WdTagger::tag_stream(io::IByteReader &reader,
+                                  std::size_t total_bytes) const {
+  if (total_bytes > kMaxImageBytes) {
     return TaggerResult::err(TaggerError::ImageTooLarge);
   }
-  if (status == 503) {
+  if (!ensure_uploader()) {
     return TaggerResult::err(TaggerError::SidecarUnavailable);
   }
-  if (status < 200 || status >= 300) {
-    return TaggerResult::err(TaggerError::HttpError);
+
+  // sidecar 用 threshold 查询参数控制置信度，没有单独的请求头约定。
+  const std::string url =
+      endpoint_ + "/v1/tag/image?threshold=" + std::to_string(threshold_);
+  const std::array<std::string, 1> headers{
+      "Content-Type: application/octet-stream"};
+
+  io::HttpUploadOptions options;
+  options.connect_timeout_seconds = 10;
+  options.total_timeout_seconds = static_cast<std::uint32_t>(
+      std::max<std::int64_t>(1, (timeout_.count() + 999) / 1000));
+
+  auto uploaded = uploader_->upload(url, headers, reader, total_bytes, options);
+  if (!uploaded) {
+    return TaggerResult::err(map_upload_error(uploaded.error())
+                                 .value_or(TaggerError::InvalidResponse));
   }
 
-  TaggingResult result;
-  try {
-    const std::string_view body = response->getBody();
-    const nlohmann::json root = nlohmann::json::parse(body.begin(), body.end());
-    if (!root.is_object() || !parse_tags(root, "general", result.general) ||
-        !parse_tags(root, "character", result.character) ||
-        !parse_tags(root, "rating", result.rating)) {
-      return TaggerResult::err(TaggerError::InvalidResponse);
-    }
-  } catch (const nlohmann::json::exception &) {
-    return TaggerResult::err(TaggerError::InvalidResponse);
-  }
+  return parse_tag_response(uploaded->http_status, uploaded->body);
+}
 
-  return TaggerResult::ok(std::move(result));
+void WdTagger::set_uploader(std::unique_ptr<io::IHttpUploader> uploader) {
+  std::lock_guard lock(uploader_mutex_);
+  uploader_ = std::move(uploader);
+}
+
+bool WdTagger::ensure_uploader() const {
+  std::lock_guard lock(uploader_mutex_);
+  if (!uploader_) {
+    uploader_ = io::make_http_uploader();
+  }
+  return uploader_ != nullptr;
 }
 
 } // namespace tagimg

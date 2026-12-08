@@ -1,7 +1,11 @@
 #include "ai/clip_embedder.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <fstream>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <system_error>
@@ -84,6 +88,71 @@ map_request_result(drogon::ReqResult result) {
     return EmbedderError::HttpError;
   }
   return EmbedderError::HttpError;
+}
+
+// 把 sidecar 的响应体解析成向量；与 embed_bytes 共用。
+EmbedderResult parse_embed_response(int status, std::string_view body) {
+  if (status == 400) {
+    return EmbedderResult::err(EmbedderError::InvalidImage);
+  }
+  if (status == 413) {
+    return EmbedderResult::err(EmbedderError::ImageTooLarge);
+  }
+  if (status == 503) {
+    return EmbedderResult::err(EmbedderError::SidecarUnavailable);
+  }
+  if (status < 200 || status >= 300) {
+    return EmbedderResult::err(EmbedderError::HttpError);
+  }
+
+  Embedding embedding;
+  try {
+    const nlohmann::json root = nlohmann::json::parse(body.begin(), body.end());
+    if (!root.is_object()) {
+      return EmbedderResult::err(EmbedderError::InvalidResponse);
+    }
+
+    const auto dim = root.find("dim");
+    if (dim != root.end() && dim->is_number() &&
+        dim->get<std::size_t>() != ClipEmbedder::kEmbeddingDim) {
+      return EmbedderResult::err(EmbedderError::DimensionMismatch);
+    }
+
+    const auto values = root.find("embedding");
+    if (values == root.end()) {
+      return EmbedderResult::err(EmbedderError::InvalidResponse);
+    }
+    if (!parse_embedding(*values, embedding)) {
+      // 长度不对单独区分，便于排查模型/接口不匹配。
+      return EmbedderResult::err(
+          values->is_array() && values->size() != ClipEmbedder::kEmbeddingDim
+              ? EmbedderError::DimensionMismatch
+              : EmbedderError::InvalidResponse);
+    }
+  } catch (const nlohmann::json::exception &) {
+    return EmbedderResult::err(EmbedderError::InvalidResponse);
+  }
+
+  return EmbedderResult::ok(std::move(embedding));
+}
+
+// 上传错误映射到现有的 embedder 错误，保持调用方行为不变。
+std::optional<EmbedderError> map_upload_error(io::HttpUploadError error) {
+  switch (error) {
+  case io::HttpUploadError::InvalidArgument:
+    return EmbedderError::InvalidImage;
+  case io::HttpUploadError::ConnectFailed:
+    return EmbedderError::SidecarUnavailable;
+  case io::HttpUploadError::Timeout:
+    return EmbedderError::Timeout;
+  case io::HttpUploadError::HttpError:
+    return EmbedderError::HttpError;
+  case io::HttpUploadError::ReadFailed:
+    return EmbedderError::FileReadError;
+  case io::HttpUploadError::ResponseFailed:
+    return EmbedderError::InvalidResponse;
+  }
+  return EmbedderError::InvalidResponse;
 }
 
 } // namespace
@@ -186,49 +255,47 @@ ClipEmbedder::embed_bytes(std::span<const std::byte> bytes) const {
   }
 
   const int status = static_cast<int>(response->statusCode());
-  if (status == 400) {
-    return EmbedderResult::err(EmbedderError::InvalidImage);
-  }
-  if (status == 413) {
+  return parse_embed_response(status, response->getBody());
+}
+
+EmbedderResult ClipEmbedder::embed_stream(io::IByteReader &reader,
+                                          std::size_t total_bytes) const {
+  if (total_bytes > kMaxImageBytes) {
     return EmbedderResult::err(EmbedderError::ImageTooLarge);
   }
-  if (status == 503) {
+  if (!ensure_uploader()) {
     return EmbedderResult::err(EmbedderError::SidecarUnavailable);
   }
-  if (status < 200 || status >= 300) {
-    return EmbedderResult::err(EmbedderError::HttpError);
+
+  const std::string url = endpoint_ + "/v1/embed/image";
+  const std::array<std::string, 1> headers{
+      "Content-Type: application/octet-stream"};
+
+  io::HttpUploadOptions options;
+  options.connect_timeout_seconds = 10;
+  options.total_timeout_seconds = static_cast<std::uint32_t>(
+      std::max<std::int64_t>(1, (timeout_.count() + 999) / 1000));
+
+  auto uploaded = uploader_->upload(url, headers, reader, total_bytes, options);
+  if (!uploaded) {
+    return EmbedderResult::err(map_upload_error(uploaded.error())
+                                   .value_or(EmbedderError::InvalidResponse));
   }
 
-  Embedding embedding;
-  try {
-    const std::string_view body = response->getBody();
-    const nlohmann::json root = nlohmann::json::parse(body.begin(), body.end());
-    if (!root.is_object()) {
-      return EmbedderResult::err(EmbedderError::InvalidResponse);
-    }
+  return parse_embed_response(uploaded->http_status, uploaded->body);
+}
 
-    const auto dim = root.find("dim");
-    if (dim != root.end() && dim->is_number() &&
-        dim->get<std::size_t>() != kEmbeddingDim) {
-      return EmbedderResult::err(EmbedderError::DimensionMismatch);
-    }
+void ClipEmbedder::set_uploader(std::unique_ptr<io::IHttpUploader> uploader) {
+  std::lock_guard lock(uploader_mutex_);
+  uploader_ = std::move(uploader);
+}
 
-    const auto values = root.find("embedding");
-    if (values == root.end()) {
-      return EmbedderResult::err(EmbedderError::InvalidResponse);
-    }
-    if (!parse_embedding(*values, embedding)) {
-      // 长度不对单独区分，便于排查模型/接口不匹配。
-      return EmbedderResult::err(
-          values->is_array() && values->size() != kEmbeddingDim
-              ? EmbedderError::DimensionMismatch
-              : EmbedderError::InvalidResponse);
-    }
-  } catch (const nlohmann::json::exception &) {
-    return EmbedderResult::err(EmbedderError::InvalidResponse);
+bool ClipEmbedder::ensure_uploader() const {
+  std::lock_guard lock(uploader_mutex_);
+  if (!uploader_) {
+    uploader_ = io::make_http_uploader();
   }
-
-  return EmbedderResult::ok(std::move(embedding));
+  return uploader_ != nullptr;
 }
 
 TextEmbedderResult

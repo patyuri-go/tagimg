@@ -5,14 +5,14 @@
 #include <iostream>
 #include <memory>
 
+#include "cache/cache_object.hpp"
 #include "cache/image_cache_keys.hpp"
-#include "cache/image_cache_object.hpp"
 #include "cache/image_cache_store.hpp"
 
 namespace tagimg {
 namespace {
 
-void log_cache_error(std::string_view action, ImageCacheError error) {
+void log_cache_error(std::string_view action, cache::CacheError error) {
   std::cerr << "rescan cache: " << action << ": " << to_string(error) << '\n';
 }
 
@@ -30,10 +30,10 @@ void invalidate_variants(JobContext &context, const std::string &image_id) {
     if (!*found) {
       continue;
     }
-    auto object = std::make_shared<StoredImageCacheObject>(std::move(**found));
-    if (!object->remove()) {
-      std::cerr << "rescan cache: variant is in use, skipped: " << image_id
-                << '\n';
+    const auto removed = (*found)->remove();
+    if (!removed) {
+      std::cerr << "rescan cache: variant remove failed: " << image_id << ": "
+                << to_string(removed.error()) << '\n';
     }
   }
 }
@@ -53,7 +53,7 @@ void finalize_rescan_cache(JobContext &context,
       const auto committed = scan.source_cache->commit();
       if (!committed) {
         log_cache_error("source commit failed", committed.error());
-      } else if (*committed != ImageCacheCommit::Committed) {
+      } else if (*committed != cache::CacheCommit::Committed) {
         std::cerr << "rescan cache: source skipped because it exceeds the "
                      "limit: "
                   << image_ids[index] << '\n';

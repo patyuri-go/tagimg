@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <span>
 #include <string_view>
 
 #include <vips/vips.h>
@@ -166,35 +167,9 @@ int read_orientation(const VipsImage *image) {
   return std::atoi(value->c_str());
 }
 
-} // namespace
-
-Result<bool, ImageMetadataError>
-probe_supported_image(std::span<const std::byte> prefix) {
-  if (!initialize_image_processing()) {
-    return ImageMetadataError::InitializationFailed;
-  }
-  if (prefix.empty()) {
-    return false;
-  }
-
-  const char *loader = vips_foreign_find_load_buffer(prefix.data(), prefix.size());
-  if (loader == nullptr) {
-    return false;
-  }
-  return is_supported_loader_class(loader);
-}
-
-Result<ImageMetadata, ImageMetadataError>
-read_image_metadata(const std::filesystem::path &path) {
-  if (!initialize_image_processing()) {
-    return ImageMetadataError::InitializationFailed;
-  }
-
-  VipsImage *image = vips_image_new_from_file(path.c_str(), nullptr);
-  if (image == nullptr) {
-    return ImageMetadataError::OpenFailed;
-  }
-
+// 把已打开的 vips 图像转成 ImageMetadata；两个 read_image_metadata
+// 重载共用这段逻辑。
+ImageMetadata metadata_from_image(VipsImage *image) {
   ImageMetadata metadata;
 
   const int width = vips_image_get_width(image);
@@ -226,8 +201,103 @@ read_image_metadata(const std::filesystem::path &path) {
 
   metadata.mime_type = read_mime_type(image);
   metadata.taken_at = read_taken_at(image);
+  return metadata;
+}
 
+// 把 io::IByteReader 包成 libvips 的顺序 source。
+struct StreamSourceContext {
+  io::IByteReader *reader = nullptr;
+  bool failed = false;
+};
+
+void destroy_stream_source_context(gpointer data, GClosure *) {
+  delete static_cast<StreamSourceContext *>(data);
+}
+
+gint64 stream_source_read(VipsSourceCustom *, void *buffer, gint64 length,
+                          gpointer user_data) {
+  auto *context = static_cast<StreamSourceContext *>(user_data);
+  if (length <= 0) {
+    return 0;
+  }
+  const auto requested = static_cast<std::size_t>(length);
+  auto read = context->reader->read(
+      std::span<std::byte>(static_cast<std::byte *>(buffer), requested));
+  if (!read) {
+    context->failed = true;
+    return -1;
+  }
+  return static_cast<gint64>(*read);
+}
+
+} // namespace
+
+Result<bool, ImageMetadataError>
+probe_supported_image(std::span<const std::byte> prefix) {
+  if (!initialize_image_processing()) {
+    return ImageMetadataError::InitializationFailed;
+  }
+  if (prefix.empty()) {
+    return false;
+  }
+
+  const char *loader = vips_foreign_find_load_buffer(prefix.data(), prefix.size());
+  if (loader == nullptr) {
+    return false;
+  }
+  return is_supported_loader_class(loader);
+}
+
+Result<ImageMetadata, ImageMetadataError>
+read_image_metadata(const std::filesystem::path &path) {
+  if (!initialize_image_processing()) {
+    return ImageMetadataError::InitializationFailed;
+  }
+
+  VipsImage *image = vips_image_new_from_file(path.c_str(), nullptr);
+  if (image == nullptr) {
+    return ImageMetadataError::OpenFailed;
+  }
+
+  ImageMetadata metadata = metadata_from_image(image);
   g_object_unref(image);
+  return metadata;
+}
+
+Result<ImageMetadata, ImageMetadataError>
+read_image_metadata(io::IByteReader &reader) {
+  if (!initialize_image_processing()) {
+    return ImageMetadataError::InitializationFailed;
+  }
+
+  VipsSource *raw_source = VIPS_SOURCE(vips_source_custom_new());
+  if (raw_source == nullptr) {
+    return ImageMetadataError::OpenFailed;
+  }
+  auto *context = new StreamSourceContext();
+  context->reader = &reader;
+  g_signal_connect_data(raw_source, "read", G_CALLBACK(stream_source_read),
+                        context, destroy_stream_source_context,
+                        G_CONNECT_DEFAULT);
+  VipsSource *source = raw_source;
+
+  // 与按路径读取保持一致：不传 "n"，让 loader 按默认页数加载，
+  // n_pages 仍能反映动图的真实帧数。
+  VipsImage *image = vips_image_new_from_source(
+      source, "", "access", VIPS_ACCESS_SEQUENTIAL, nullptr);
+  if (image == nullptr) {
+    g_object_unref(raw_source);
+    return ImageMetadataError::OpenFailed;
+  }
+
+  // 元数据读取期间 source（以及它的 StreamSourceContext）必须保持存活。
+  ImageMetadata metadata = metadata_from_image(image);
+  const bool read_failed = context->failed;
+  g_object_unref(image);
+  g_object_unref(raw_source);
+  if (read_failed) {
+    return ImageMetadataError::OpenFailed;
+  }
   return metadata;
 }
 

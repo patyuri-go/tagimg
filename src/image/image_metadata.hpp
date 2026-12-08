@@ -7,6 +7,7 @@
 #include <string>
 
 #include "common/result.hpp"
+#include "io/byte_io.hpp"
 
 namespace tagimg {
 
@@ -39,5 +40,12 @@ probe_supported_image(std::span<const std::byte> prefix);
 // libvips 无法打开文件时返回 OpenFailed；能打开但缺某个字段时该字段为空。
 [[nodiscard]] Result<ImageMetadata, ImageMetadataError>
 read_image_metadata(const std::filesystem::path &path);
+
+// 从字节流读取同样的元数据。
+//
+// 用顺序 source 让 libvips 直接从流里解析头部，读完即停；不会把整张图
+// 读入内存。读取失败返回 OpenFailed；流层错误同样归为 OpenFailed。
+[[nodiscard]] Result<ImageMetadata, ImageMetadataError>
+read_image_metadata(io::IByteReader &reader);
 
 } // namespace tagimg

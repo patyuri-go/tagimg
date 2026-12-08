@@ -229,7 +229,7 @@ int main() {
     auto opened = tagimg::ImageCacheStore::open(config->cache, config_dir);
     if (!opened) {
       std::cerr << "image cache open failed: "
-                << tagimg::to_string(opened.error()) << std::endl;
+                << tagimg::cache::to_string(opened.error()) << std::endl;
       if (config->cache.enabled) {
         return 2;
       }

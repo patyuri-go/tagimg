@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include "cache/image_cache_internal.hpp"
+#include "cache/image_cache_object.hpp"
 
 namespace tagimg {
 namespace {
@@ -88,19 +89,19 @@ void clear_directory(const std::filesystem::path &directory) {
   }
 }
 
-Result<std::uint64_t, ImageCacheError>
+Result<std::uint64_t, cache::CacheError>
 query_total_bytes(cache_detail::SharedState &state) {
   try {
     long long total = 0;
     state.sql << kSumSql, soci::into(total);
     return total > 0 ? static_cast<std::uint64_t>(total) : 0;
   } catch (const std::exception &) {
-    return ImageCacheError::QueryFailed;
+    return cache::CacheError::Io;
   }
 }
 
-Result<void, ImageCacheError> setup_schema(cache_detail::SharedState &state,
-                                           bool &table_existed) {
+Result<void, cache::CacheError> setup_schema(cache_detail::SharedState &state,
+                                             bool &table_existed) {
   try {
     std::string journal_mode;
     state.sql << "PRAGMA journal_mode=WAL", soci::into(journal_mode);
@@ -108,7 +109,7 @@ Result<void, ImageCacheError> setup_schema(cache_detail::SharedState &state,
     state.sql << "PRAGMA busy_timeout=5000", soci::into(busy_timeout);
     state.sql << "PRAGMA synchronous=NORMAL";
   } catch (const std::exception &) {
-    return ImageCacheError::OpenFailed;
+    return cache::CacheError::Io;
   }
 
   try {
@@ -118,19 +119,19 @@ Result<void, ImageCacheError> setup_schema(cache_detail::SharedState &state,
         soci::into(count);
     table_existed = count > 0;
   } catch (const std::exception &) {
-    return ImageCacheError::OpenFailed;
+    return cache::CacheError::Io;
   }
 
   try {
     state.sql << kCreateTableSql;
     state.sql << kCreateIndexSql;
   } catch (const std::exception &) {
-    return ImageCacheError::SchemaFailed;
+    return cache::CacheError::Io;
   }
   return {};
 }
 
-Result<void, ImageCacheError> reconcile(cache_detail::SharedState &state) {
+Result<void, cache::CacheError> reconcile(cache_detail::SharedState &state) {
   std::unordered_set<std::string> indexed;
   std::vector<std::string> dead_keys;
 
@@ -153,7 +154,7 @@ Result<void, ImageCacheError> reconcile(cache_detail::SharedState &state) {
       }
     }
   } catch (const std::exception &) {
-    return ImageCacheError::QueryFailed;
+    return cache::CacheError::Io;
   }
 
   if (!dead_keys.empty()) {
@@ -165,7 +166,7 @@ Result<void, ImageCacheError> reconcile(cache_detail::SharedState &state) {
       }
       transaction.commit();
     } catch (const std::exception &) {
-      return ImageCacheError::QueryFailed;
+      return cache::CacheError::Io;
     }
   }
 
@@ -249,6 +250,15 @@ bool is_in_use_locked(const SharedState &state,
          state.writers.find(key) != state.writers.end();
 }
 
+std::shared_ptr<std::atomic<bool>> closed_flag_locked(SharedState &state,
+                                                      const std::string &key) {
+  auto &flag = state.closed[key];
+  if (!flag) {
+    flag = std::make_shared<std::atomic<bool>>(false);
+  }
+  return flag;
+}
+
 std::string relative_cache_path(std::string_view hash,
                                 std::string_view extension) {
   if (hash.size() < 2) {
@@ -264,7 +274,7 @@ std::string relative_cache_path(std::string_view hash,
   return path;
 }
 
-Result<ImageCacheCommit, ImageCacheError>
+Result<cache::CacheCommit, cache::CacheError>
 commit_entry(const std::shared_ptr<SharedState> &state,
              const std::string &canonical_key, const std::string &hash,
              const std::string &extension, std::string content_type,
@@ -276,7 +286,7 @@ commit_entry(const std::shared_ptr<SharedState> &state,
   if (limited && size_bytes > state->max_bytes) {
     std::error_code remove_error;
     std::filesystem::remove(temporary_path, remove_error);
-    return ImageCacheCommit::SkippedOverLimit;
+    return cache::CacheCommit::SkippedOverLimit;
   }
 
   std::uint64_t old_size = 0;
@@ -291,7 +301,7 @@ commit_entry(const std::shared_ptr<SharedState> &state,
       old_size = static_cast<std::uint64_t>((*it).get<long long>(1));
     }
   } catch (const std::exception &) {
-    return ImageCacheError::QueryFailed;
+    return cache::CacheError::Io;
   }
 
   struct Victim {
@@ -330,28 +340,28 @@ commit_entry(const std::shared_ptr<SharedState> &state,
         }
       }
     } catch (const std::exception &) {
-      return ImageCacheError::QueryFailed;
+      return cache::CacheError::Io;
     }
     if (projected > state->max_bytes) {
       std::error_code remove_error;
       std::filesystem::remove(temporary_path, remove_error);
-      return ImageCacheCommit::SkippedOverLimit;
+      return cache::CacheCommit::SkippedOverLimit;
     }
   }
 
   const std::string relative = relative_cache_path(hash, extension);
   if (relative.empty()) {
-    return ImageCacheError::IoFailed;
+    return cache::CacheError::Io;
   }
   const auto final_path = state->root / relative;
   std::error_code error;
   std::filesystem::create_directories(final_path.parent_path(), error);
   if (error) {
-    return ImageCacheError::IoFailed;
+    return cache::CacheError::Io;
   }
   std::filesystem::rename(temporary_path, final_path, error);
   if (error) {
-    return ImageCacheError::IoFailed;
+    return cache::CacheError::Io;
   }
 
   if (content_type.empty()) {
@@ -374,7 +384,7 @@ commit_entry(const std::shared_ptr<SharedState> &state,
         soci::use(cache_type, "type"), soci::use(content_type, "content_type");
     transaction.commit();
   } catch (const std::exception &) {
-    return ImageCacheError::QueryFailed;
+    return cache::CacheError::Io;
   }
 
   std::uint64_t removed = old_size;
@@ -391,7 +401,7 @@ commit_entry(const std::shared_ptr<SharedState> &state,
     std::filesystem::remove(state->root / victim.file_path, remove_error);
   }
 
-  return ImageCacheCommit::Committed;
+  return cache::CacheCommit::Committed;
 }
 
 void self_heal_locked(SharedState &state, const std::string &canonical_key,
@@ -449,7 +459,7 @@ bool ImageCacheStore::enabled() const noexcept {
   return impl_ && impl_->state && impl_->state->enabled;
 }
 
-Result<ImageCacheStore, ImageCacheError>
+Result<ImageCacheStore, cache::CacheError>
 ImageCacheStore::open(const ImageCacheConfig &config,
                       const std::filesystem::path &base_dir) {
   std::filesystem::path root = config.directory;
@@ -470,11 +480,11 @@ ImageCacheStore::open(const ImageCacheConfig &config,
   std::error_code error;
   std::filesystem::create_directories(root, error);
   if (error) {
-    return ImageCacheError::OpenFailed;
+    return cache::CacheError::Io;
   }
   std::filesystem::create_directories(root / "tmp", error);
   if (error) {
-    return ImageCacheError::OpenFailed;
+    return cache::CacheError::Io;
   }
 
   auto state = std::make_shared<cache_detail::SharedState>();
@@ -485,7 +495,7 @@ ImageCacheStore::open(const ImageCacheConfig &config,
   try {
     state->sql.open(soci::sqlite3, (root / "index.sqlite3").string());
   } catch (const std::exception &) {
-    return ImageCacheError::OpenFailed;
+    return cache::CacheError::Io;
   }
 
   bool table_existed = false;
@@ -515,23 +525,23 @@ ImageCacheStore::open(const ImageCacheConfig &config,
   return ImageCacheStore(std::move(impl));
 }
 
-Result<std::optional<StoredImageCacheObject>, ImageCacheError>
+Result<std::unique_ptr<cache::ICacheObject>, cache::CacheError>
 ImageCacheStore::find(const ImageCacheKey &key) {
   if (!impl_ || !impl_->state) {
-    return ImageCacheError::OpenFailed;
+    return cache::CacheError::Io;
   }
   if (!is_valid_cache_key(key)) {
-    return ImageCacheError::InvalidKey;
+    return cache::CacheError::InvalidArgument;
   }
   if (!impl_->state->enabled) {
-    return std::optional<StoredImageCacheObject>{};
+    return std::unique_ptr<cache::ICacheObject>();
   }
 
   const auto state = impl_->state;
   const std::string canonical = canonical_cache_key(key);
   const std::string hash = cache_key_hash(canonical);
   if (hash.empty()) {
-    return ImageCacheError::IoFailed;
+    return cache::CacheError::Io;
   }
   const std::string extension = normalize_extension(key.params.extension);
 
@@ -546,63 +556,61 @@ ImageCacheStore::find(const ImageCacheKey &key) {
         (state->sql.prepare << kFindSql, soci::use(now), soci::use(canonical));
     auto it = rows.begin();
     if (it == rows.end()) {
-      return std::optional<StoredImageCacheObject>{};
+      return std::unique_ptr<cache::ICacheObject>();
     }
     relative = (*it).get<std::string>(0);
     stored_size = static_cast<std::uint64_t>((*it).get<long long>(1));
     content_type = (*it).get<std::string>(2);
   } catch (const std::exception &) {
-    return ImageCacheError::QueryFailed;
+    return cache::CacheError::Io;
   }
-
-  cache_detail::acquire_reader_locked(*state, canonical);
 
   const auto absolute = state->root / relative;
   std::error_code error;
   const auto actual = std::filesystem::file_size(absolute, error);
   if (error || actual != stored_size) {
     cache_detail::self_heal_locked(*state, canonical, relative, stored_size);
-    cache_detail::release_use_locked(*state, canonical, true);
-    return std::optional<StoredImageCacheObject>{};
+    return std::unique_ptr<cache::ICacheObject>();
   }
 
-  auto input = std::make_unique<std::ifstream>(absolute, std::ios::binary);
-  if (!*input) {
-    cache_detail::self_heal_locked(*state, canonical, relative, stored_size);
-    cache_detail::release_use_locked(*state, canonical, true);
-    return std::optional<StoredImageCacheObject>{};
-  }
-
-  auto object = std::make_unique<cache_detail::ObjectImpl>();
+  cache_detail::acquire_reader_locked(*state, canonical);
+  auto object = std::make_shared<cache_detail::ObjectImpl>();
   object->state = state;
   object->key = key;
   object->canonical_key = canonical;
   object->hash = hash;
   object->extension = extension;
-  object->content_type = std::move(content_type);
+  object->metadata.content_type = std::move(content_type);
   object->size_bytes = stored_size;
-  object->path = absolute;
+  object->final_path = absolute;
+  object->from_find = true;
   object->reader = true;
-  object->input = std::move(input);
+  object->readable = true;
+  object->finished = true;
+  object->committed = true;
+  object->closed_flag = cache_detail::closed_flag_locked(*state, canonical);
 
-  return std::optional<StoredImageCacheObject>(
-      StoredImageCacheObject(std::move(object)));
+  return std::unique_ptr<cache::ICacheObject>(
+      new cache::StoredImageCacheObject(std::move(object)));
 }
 
-Result<StoredImageCacheObject, ImageCacheError>
+Result<std::unique_ptr<cache::ICacheObject>, cache::CacheError>
 ImageCacheStore::create(const ImageCacheKey &key) {
   if (!impl_ || !impl_->state) {
-    return ImageCacheError::OpenFailed;
+    return cache::CacheError::Io;
   }
   if (!is_valid_cache_key(key)) {
-    return ImageCacheError::InvalidKey;
+    return cache::CacheError::InvalidArgument;
+  }
+  if (!impl_->state->enabled) {
+    return cache::CacheError::Closed;
   }
 
   const auto state = impl_->state;
   const std::string canonical = canonical_cache_key(key);
   const std::string hash = cache_key_hash(canonical);
   if (hash.empty()) {
-    return ImageCacheError::IoFailed;
+    return cache::CacheError::Io;
   }
   const std::string extension = normalize_extension(key.params.extension);
 
@@ -611,34 +619,36 @@ ImageCacheStore::create(const ImageCacheKey &key) {
   std::error_code error;
   std::filesystem::create_directories(state->root / "tmp", error);
   if (error) {
-    return ImageCacheError::IoFailed;
+    return cache::CacheError::Io;
   }
 
   const auto temporary =
       state->root / "tmp" /
       (hash + "." + unique_suffix() + "." + extension + ".part");
-  auto output = std::make_unique<std::ofstream>(temporary, std::ios::binary |
-                                                               std::ios::trunc);
-  if (!*output) {
-    return ImageCacheError::IoFailed;
-  }
 
   cache_detail::acquire_writer_locked(*state, canonical);
 
-  auto object = std::make_unique<cache_detail::ObjectImpl>();
+  auto object = std::make_shared<cache_detail::ObjectImpl>();
   object->state = state;
   object->key = key;
   object->canonical_key = canonical;
   object->hash = hash;
   object->extension = extension;
-  object->content_type = key.params.content_type;
-  object->path =
+  object->metadata.content_type = key.params.content_type;
+  object->final_path =
       state->root / cache_detail::relative_cache_path(hash, extension);
   object->temporary_path = temporary;
   object->writer = true;
-  object->output = std::move(output);
+  // 复用同 key 的失效标志，让在途读写流一起被 remove() 打断；但若该标志
+  // 已经被上一代 remove() 置位，就换一代新的，否则重新写入会立刻 Closed。
+  object->closed_flag = cache_detail::closed_flag_locked(*state, canonical);
+  if (object->closed_flag->load(std::memory_order_relaxed)) {
+    object->closed_flag = std::make_shared<std::atomic<bool>>(false);
+    state->closed[canonical] = object->closed_flag;
+  }
 
-  return StoredImageCacheObject(std::move(object));
+  return std::unique_ptr<cache::ICacheObject>(
+      new cache::StoredImageCacheObject(std::move(object)));
 }
 
 } // namespace tagimg

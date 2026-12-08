@@ -22,8 +22,11 @@
 
 namespace tagimg {
 
+namespace cache {
+class ICacheObject;
+} // namespace cache
+
 class ImageCacheStore;
-class StoredImageCacheObject;
 
 enum class JobError {
   InvalidArgument,
@@ -63,7 +66,7 @@ struct ScanResult {
   ImageMetadata metadata;
   // 重扫时下载的源文件缓存写对象；事务成功后由调用方 commit。
   // 初次扫描没有 image_id，因此为空。
-  std::shared_ptr<StoredImageCacheObject> source_cache;
+  std::shared_ptr<cache::ICacheObject> source_cache;
 };
 
 // AddJob 的完整输入；entity_ids 与 title 必填。

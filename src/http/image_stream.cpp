@@ -28,12 +28,12 @@
 #include <vips/vips.h>
 
 #include "cache/image_cache_keys.hpp"
-#include "cache/image_cache_object.hpp"
 #include "cache/image_cache_store.hpp"
 #include "common/uuid.hpp"
 #include "http/json_helpers.hpp"
 #include "http/request_context.hpp"
 #include "image/animated_avif.hpp"
+#include "io/byte_io.hpp"
 #include "io/byte_stream.hpp"
 #include "io/temp_file.hpp"
 
@@ -230,26 +230,56 @@ bool image_is_animated(VipsImage *image) {
   return page_height > 0 && vips_image_get_height(image) > page_height;
 }
 
-void log_cache_error(std::string_view action, ImageCacheError error) {
+void log_cache_error(std::string_view action, cache::CacheError error) {
   std::cerr << "image cache: " << action << ": " << to_string(error) << '\n';
 }
 
-// 源文件下载期间同时写入的缓存对象。写失败只影响缓存，不影响响应。
+// 把缓存对象的读流包成 libvips 的顺序 source。source 存活期间 reader
+// 必须有效，因此由 SourceContext 一同持有。
+struct CacheSourceContext {
+  std::unique_ptr<io::IByteReader> reader;
+  bool failed = false;
+};
+
+void destroy_cache_source_context(gpointer data, GClosure *) {
+  delete static_cast<CacheSourceContext *>(data);
+}
+
+gint64 cache_source_read(VipsSourceCustom *, void *buffer, gint64 length,
+                         gpointer user_data) {
+  auto *context = static_cast<CacheSourceContext *>(user_data);
+  if (length <= 0) {
+    return 0;
+  }
+  if (!context->reader) {
+    context->failed = true;
+    return -1;
+  }
+  auto read = context->reader->read(std::span<std::byte>(
+      static_cast<std::byte *>(buffer), static_cast<std::size_t>(length)));
+  if (!read) {
+    context->failed = true;
+    return -1;
+  }
+  return static_cast<gint64>(*read);
+}
+
+// 源文件下载期间把上游字节同时写进缓存写流。写失败只影响缓存，不影响
+// 响应。finish() 之后本对象转为只读，可以直接 open_read()。
 class SourceCacheState {
 public:
-  explicit SourceCacheState(std::shared_ptr<StoredImageCacheObject> object)
-      : object_(std::move(object)) {
+  explicit SourceCacheState(std::unique_ptr<cache::ICacheObject> object,
+                            std::unique_ptr<io::IByteWriter> writer)
+      : object_(std::move(object)), writer_(std::move(writer)) {
   }
 
   bool write(std::span<const std::byte> data) {
     std::lock_guard lock(mutex_);
-    if (failed_ || finished_ || !object_) {
+    if (failed_ || finished_ || !writer_) {
       return false;
     }
-    auto &out = object_->write();
-    out.write(reinterpret_cast<const char *>(data.data()),
-              static_cast<std::streamsize>(data.size()));
-    if (!out.good()) {
+    auto written = writer_->write(data);
+    if (!written) {
       failed_ = true;
       return false;
     }
@@ -264,24 +294,33 @@ public:
   void set_content_type(std::string_view content_type) {
     std::lock_guard lock(mutex_);
     content_type_ = content_type;
-    if (object_) {
-      object_->set_content_type(content_type_);
-    }
   }
 
-  // 下载完整时 commit 并 pin；返回是否已可作为文件读取。
+  // 下载完整时 finish 写流并提交；返回对象是否已可读。
   bool finish() {
     std::lock_guard lock(mutex_);
     if (finished_) {
       return stored_;
     }
     finished_ = true;
-    if (!object_ || failed_ || !complete_) {
+    if (!object_ || !writer_ || failed_ || !complete_) {
+      writer_.reset();
       object_.reset();
       return false;
     }
-    if (!content_type_.empty()) {
-      object_->set_content_type(content_type_);
+    cache::CacheMetadata metadata;
+    metadata.content_type = content_type_;
+    const auto written = writer_->finish();
+    writer_.reset();
+    if (!written) {
+      object_.reset();
+      return false;
+    }
+    if (!metadata.content_type.empty()) {
+      const auto applied = object_->set_metadata(std::move(metadata));
+      if (!applied) {
+        log_cache_error("source metadata failed", applied.error());
+      }
     }
     const auto committed = object_->commit();
     if (!committed) {
@@ -289,14 +328,8 @@ public:
       object_.reset();
       return false;
     }
-    if (*committed != ImageCacheCommit::Committed) {
+    if (*committed != cache::CacheCommit::Committed) {
       std::cerr << "image cache: source skipped because it exceeds the limit\n";
-      object_.reset();
-      return false;
-    }
-    const auto pinned = object_->pin();
-    if (!pinned) {
-      log_cache_error("source pin failed", pinned.error());
       object_.reset();
       return false;
     }
@@ -310,6 +343,7 @@ public:
       return;
     }
     finished_ = true;
+    writer_.reset();
     object_.reset();
   }
 
@@ -323,19 +357,15 @@ public:
     return stored_;
   }
 
-  [[nodiscard]] std::shared_ptr<StoredImageCacheObject> object() const {
+  [[nodiscard]] std::shared_ptr<cache::ICacheObject> object() const {
     std::lock_guard lock(mutex_);
     return object_;
   }
 
-  [[nodiscard]] std::filesystem::path file_path() const {
-    std::lock_guard lock(mutex_);
-    return object_ ? object_->file_path() : std::filesystem::path();
-  }
-
 private:
   mutable std::mutex mutex_;
-  std::shared_ptr<StoredImageCacheObject> object_;
+  std::shared_ptr<cache::ICacheObject> object_;
+  std::unique_ptr<io::IByteWriter> writer_;
   std::string content_type_;
   bool failed_ = false;
   bool complete_ = false;
@@ -403,7 +433,8 @@ struct TargetContext {
   // 不拥有流；ResponseStream 由 pump_avif 的栈上 unique_ptr 管理。
   drogon::ResponseStream *stream = nullptr;
   RequestContext *request = nullptr;
-  std::shared_ptr<StoredImageCacheObject> cache;
+  // 只缓存可写时的变体写流；写完由 pump_avif 收尾。
+  std::unique_ptr<io::IByteWriter> *cache_writer = nullptr;
   bool cache_failed = false;
   bool failed = false;
 };
@@ -426,11 +457,12 @@ gint64 target_write(VipsTargetCustom *, const void *data, gint64 length,
     return -1;
   }
   const auto size = static_cast<std::size_t>(length);
-  if (context->cache && !context->cache_failed) {
-    auto &out = context->cache->write();
-    out.write(static_cast<const char *>(data),
-              static_cast<std::streamsize>(size));
-    if (!out.good()) {
+  if (context->cache_writer && *context->cache_writer &&
+      !context->cache_failed) {
+    auto written = (*context->cache_writer)
+                       ->write(std::span<const std::byte>(
+                           static_cast<const std::byte *>(data), size));
+    if (!written) {
       context->cache_failed = true;
     }
   }
@@ -508,9 +540,10 @@ struct ImageStreamer::Impl : std::enable_shared_from_this<ImageStreamer::Impl> {
     VipsImagePtr image;
     VipsSourcePtr source;
     // 正在读取的缓存条目；pump 结束前一直持有，防止被淘汰。
-    std::shared_ptr<StoredImageCacheObject> cache_pin;
-    // 当前变体的写缓存对象；成功编码并发送完成后提交。
-    std::shared_ptr<StoredImageCacheObject> variant_cache;
+    std::shared_ptr<cache::ICacheObject> cache_pin;
+    // 当前变体的写缓存；成功编码并发送完成后提交。
+    std::shared_ptr<cache::ICacheObject> variant_cache;
+    std::unique_ptr<io::IByteWriter> variant_writer;
     // 源文件下载时同步写入的缓存对象。
     std::shared_ptr<SourceCacheState> source_cache;
     std::atomic<bool> source_cache_active{false};
@@ -626,11 +659,12 @@ struct ImageStreamer::Impl : std::enable_shared_from_this<ImageStreamer::Impl> {
       Clock::time_point deadline,
       std::function<void(const drogon::HttpResponsePtr &)> callback);
 
-  // 从已落盘的源缓存文件解码；session->cache_pin 负责保活。
+  // 从缓存读流解码；source 由 VipsSourcePtr 持有 error 上下文。
   ProcessResult process_cached_source(
       const std::shared_ptr<StreamSession> &session,
-      const std::filesystem::path &path, const ImageStreamOptions &options,
-      const std::string &etag, Clock::time_point deadline,
+      std::shared_ptr<cache::ICacheObject> object,
+      const ImageStreamOptions &options, const std::string &etag,
+      Clock::time_point deadline,
       std::function<void(const drogon::HttpResponsePtr &)> callback);
 
   // 创建一个源缓存写对象；失败或禁用时返回空。
@@ -642,7 +676,7 @@ struct ImageStreamer::Impl : std::enable_shared_from_this<ImageStreamer::Impl> {
   void build_variant_cache(const std::shared_ptr<StreamSession> &session,
                            const ImageStreamOptions &options);
 
-  // 把剩余上游字节读完并提交源缓存；返回是否可作为文件读取。
+  // 把剩余上游字节读完并提交源缓存；返回是否已入库。
   bool drain_source_cache(const std::shared_ptr<StreamSession> &session);
 
   void respond_ok(
@@ -651,10 +685,10 @@ struct ImageStreamer::Impl : std::enable_shared_from_this<ImageStreamer::Impl> {
       std::string etag,
       const std::function<void(const drogon::HttpResponsePtr &)> &callback);
 
-  // 命中缓存时直接把文件流给客户端。
+  // 命中缓存时直接把缓存读流写给客户端。
   void respond_cache_hit(
       const std::shared_ptr<StreamSession> &session,
-      std::shared_ptr<StoredImageCacheObject> object,
+      std::shared_ptr<cache::ICacheObject> object,
       const std::string &content_type, ImageStreamOptions options,
       std::string etag,
       const std::function<void(const drogon::HttpResponsePtr &)> &callback);
@@ -687,10 +721,9 @@ struct ImageStreamer::Impl : std::enable_shared_from_this<ImageStreamer::Impl> {
   void pump(const std::shared_ptr<StreamSession> &session,
             drogon::ResponseStreamPtr stream);
 
-  void pump_cache_file(
-      const std::shared_ptr<StreamSession> &session,
-      std::shared_ptr<StoredImageCacheObject> object,
-      drogon::ResponseStreamPtr stream);
+  void pump_cache_file(const std::shared_ptr<StreamSession> &session,
+                       std::shared_ptr<cache::ICacheObject> object,
+                       drogon::ResponseStreamPtr stream);
 
   void pump_avif(const std::shared_ptr<StreamSession> &session,
                  VipsImagePtr image, VipsSourcePtr source,
@@ -890,8 +923,13 @@ std::shared_ptr<SourceCacheState> ImageStreamer::Impl::open_source_cache(
     log_cache_error("source create failed", created.error());
     return {};
   }
-  auto state = std::make_shared<SourceCacheState>(
-      std::make_shared<StoredImageCacheObject>(std::move(*created)));
+  auto writer = (*created)->open_write();
+  if (!writer) {
+    log_cache_error("source open_write failed", writer.error());
+    return {};
+  }
+  auto state = std::make_shared<SourceCacheState>(std::move(*created),
+                                                  std::move(*writer));
   if (!mime_type.empty()) {
     state->set_content_type(mime_type);
   }
@@ -913,8 +951,13 @@ void ImageStreamer::Impl::build_variant_cache(
     log_cache_error("variant create failed", created.error());
     return;
   }
-  session->variant_cache = std::make_shared<StoredImageCacheObject>(
-      std::move(*created));
+  auto writer = (*created)->open_write();
+  if (!writer) {
+    log_cache_error("variant open_write failed", writer.error());
+    return;
+  }
+  session->variant_cache = std::move(*created);
+  session->variant_writer = std::move(*writer);
 }
 
 bool ImageStreamer::Impl::drain_source_cache(
@@ -1045,15 +1088,16 @@ void ImageStreamer::Impl::resolve(
     if (!found) {
       log_cache_error("variant find failed", found.error());
     } else if (*found) {
-      auto object = std::make_shared<StoredImageCacheObject>(
-          std::move(**found));
+      auto object = std::shared_ptr<cache::ICacheObject>(std::move(*found));
       session->cache_pin = object;
       if (stop_if_cancelled()) {
         return;
       }
-      const std::string content_type =
-          object->content_type().empty() ? "image/avif"
-                                         : object->content_type();
+      const auto meta = object->metadata();
+      std::string content_type = "image/avif";
+      if (meta && !meta->content_type.empty()) {
+        content_type = meta->content_type;
+      }
       auto self = shared_from_this();
       post([self, session, object, content_type, options = options, etag,
             callback = std::move(callback)]() mutable {
@@ -1071,16 +1115,16 @@ void ImageStreamer::Impl::resolve(
     if (!found) {
       log_cache_error("source find failed", found.error());
     } else if (*found) {
-      auto object = std::make_shared<StoredImageCacheObject>(
-          std::move(**found));
+      auto object = std::shared_ptr<cache::ICacheObject>(std::move(*found));
       session->cache_pin = object;
       if (stop_if_cancelled()) {
         return;
       }
       if (original) {
-        const std::string content_type =
-            object->content_type().empty() ? "application/octet-stream"
-                                           : object->content_type();
+        const auto meta = object->metadata();
+        const std::string content_type = !meta || meta->content_type.empty()
+                                             ? "application/octet-stream"
+                                             : meta->content_type;
         auto self = shared_from_this();
         post([self, session, object, content_type, options = options, etag,
               callback = std::move(callback)]() mutable {
@@ -1091,18 +1135,22 @@ void ImageStreamer::Impl::resolve(
       }
 
       build_variant_cache(session, options);
-      auto result = process_cached_source(session, object->file_path(),
-                                          options, etag, deadline, callback);
+      auto result = process_cached_source(session, object, options, etag,
+                                          deadline, callback);
       if (result != ProcessResult::Fallback) {
         if (result == ProcessResult::TimedOut) {
           stop_session(session, options, callback);
         }
         return;
       }
-      // 缓存文件损坏或无法解码：删掉该条目，继续走上游。
-      object->remove();
+      // 缓存内容损坏或无法解码：删掉该条目，继续走上游。
+      const auto removed = object->remove();
+      if (!removed) {
+        log_cache_error("source remove failed", removed.error());
+      }
       session->cache_pin.reset();
       session->variant_cache.reset();
+      session->variant_writer.reset();
       if (stop_if_cancelled()) {
         return;
       }
@@ -1187,12 +1235,11 @@ void ImageStreamer::Impl::resolve(
   auto result = process_streaming(session, url, options, etag, deadline,
                                   callback);
   if (result == ProcessResult::Fallback) {
-    // 流式解码失败：先把剩余上游字节收完并提交源缓存，再从缓存文件重试，
+    // 流式解码失败：先把剩余上游字节收完并提交源缓存，再从缓存读流重试，
     // 避免第二次下载。
     if (drain_source_cache(session)) {
-      result = process_cached_source(
-          session, session->cache_pin->file_path(), options, etag, deadline,
-          callback);
+      result = process_cached_source(session, session->cache_pin, options, etag,
+                                     deadline, callback);
     }
     if (result == ProcessResult::Fallback) {
       result = process_temp(session, url, options, etag, deadline, callback);
@@ -1614,8 +1661,9 @@ ImageStreamer::Impl::ProcessResult ImageStreamer::Impl::process_temp(
 
 ImageStreamer::Impl::ProcessResult ImageStreamer::Impl::process_cached_source(
     const std::shared_ptr<StreamSession> &session,
-    const std::filesystem::path &path, const ImageStreamOptions &options,
-    const std::string &etag, Clock::time_point deadline,
+    std::shared_ptr<cache::ICacheObject> object,
+    const ImageStreamOptions &options, const std::string &etag,
+    Clock::time_point deadline,
     std::function<void(const drogon::HttpResponsePtr &)> callback) {
   if (session->context->cancelled()) {
     return ProcessResult::TimedOut;
@@ -1631,28 +1679,38 @@ ImageStreamer::Impl::ProcessResult ImageStreamer::Impl::process_cached_source(
     session->stream.reset();
   }
 
-  std::string load_mime;
-  {
-    std::ifstream probe(path, std::ios::binary);
-    if (probe) {
-      std::array<char, kSniffBytes> head{};
-      probe.read(head.data(), static_cast<std::streamsize>(head.size()));
-      const auto got = static_cast<std::size_t>(probe.gcount());
-      load_mime = sniff_image_mime(
-          reinterpret_cast<const std::uint8_t *>(head.data()), got);
-    }
+  auto opened = object->open_read();
+  if (!opened) {
+    std::cerr << "image cache: cached source open_read failed: "
+              << to_string(opened.error()) << '\n';
+    return ProcessResult::Fallback;
   }
 
+  VipsSource *raw_source = VIPS_SOURCE(vips_source_custom_new());
+  if (raw_source == nullptr) {
+    return ProcessResult::Fallback;
+  }
+  auto *context = new CacheSourceContext();
+  context->reader = std::move(*opened);
+  g_signal_connect_data(raw_source, "read", G_CALLBACK(cache_source_read),
+                        context, destroy_cache_source_context,
+                        G_CONNECT_DEFAULT);
+  VipsSourcePtr source(raw_source, VipsSourceDeleter{});
+
+  // 多页格式按多页加载，动图统计帧数才对；按元数据里的 MIME 判断。
+  std::string load_mime;
+  if (auto cached_metadata = object->metadata()) {
+    load_mime = cached_metadata->content_type;
+  }
   VipsImage *raw_image = nullptr;
   if (mime_supports_multipage_load(load_mime)) {
-    raw_image = vips_image_new_from_file(path.c_str(), "access",
-                                         VIPS_ACCESS_SEQUENTIAL, "n", -1,
-                                         nullptr);
+    raw_image = vips_image_new_from_source(
+        source.get(), "", "access", VIPS_ACCESS_SEQUENTIAL, "n", -1, nullptr);
   } else {
-    raw_image = vips_image_new_from_file(
-        path.c_str(), "access", VIPS_ACCESS_SEQUENTIAL, nullptr);
+    raw_image = vips_image_new_from_source(source.get(), "", "access",
+                                           VIPS_ACCESS_SEQUENTIAL, nullptr);
   }
-  if (raw_image == nullptr) {
+  if (raw_image == nullptr || context->failed) {
     log_vips_error("cached source decode failed");
     return ProcessResult::Fallback;
   }
@@ -1684,10 +1742,11 @@ ImageStreamer::Impl::ProcessResult ImageStreamer::Impl::process_cached_source(
       return ProcessResult::Done;
     }
 
+    // 动图逐帧编码时还要继续从 source 读，因此把 source 一起交给 session。
     {
       std::lock_guard lock(mutex);
       session->image = image;
-      session->source.reset();
+      session->source = source;
     }
 
     if (!acquire_encode_slot(session, deadline)) {
@@ -1700,10 +1759,10 @@ ImageStreamer::Impl::ProcessResult ImageStreamer::Impl::process_cached_source(
     }
 
     auto self = shared_from_this();
-    post([self, session, image, options = options, etag = etag, deadline,
-          callback = std::move(callback)]() mutable {
-      self->respond_avif_stream(session, image, VipsSourcePtr(), options, etag,
-                                deadline, true, callback);
+    post([self, session, image, source, options = options, etag = etag,
+          deadline, callback = std::move(callback)]() mutable {
+      self->respond_avif_stream(session, image, source, options, etag, deadline,
+                                true, callback);
     });
     return ProcessResult::Done;
   }
@@ -1799,7 +1858,7 @@ void ImageStreamer::Impl::respond_ok(
 
 void ImageStreamer::Impl::respond_cache_hit(
     const std::shared_ptr<StreamSession> &session,
-    std::shared_ptr<StoredImageCacheObject> object,
+    std::shared_ptr<cache::ICacheObject> object,
     const std::string &content_type, ImageStreamOptions options,
     std::string etag,
     const std::function<void(const drogon::HttpResponsePtr &)> &callback) {
@@ -1971,29 +2030,40 @@ void ImageStreamer::Impl::pump(const std::shared_ptr<StreamSession> &session,
 
 void ImageStreamer::Impl::pump_cache_file(
     const std::shared_ptr<StreamSession> &session,
-    std::shared_ptr<StoredImageCacheObject> object,
+    std::shared_ptr<cache::ICacheObject> object,
     drogon::ResponseStreamPtr stream) {
   session->started.store(true, std::memory_order_relaxed);
 
   auto self = shared_from_this();
   std::thread([self, session, object = std::move(object),
                stream = std::move(stream)]() mutable {
-    std::vector<char> buffer(kChunkBytes);
-    while (!session->context->cancelled()) {
-      auto &input = object->read();
-      input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-      const auto got = input.gcount();
-      if (got <= 0) {
+    std::vector<std::byte> buffer(kChunkBytes);
+    std::unique_ptr<io::IByteReader> reader;
+    auto opened = object->open_read();
+    if (!opened) {
+      std::cerr << "image cache: cache hit open_read failed: "
+                << to_string(opened.error()) << '\n';
+    } else {
+      reader = std::move(*opened);
+    }
+    while (reader && !session->context->cancelled()) {
+      auto read = reader->read(buffer);
+      if (!read) {
         break;
       }
-      if (!stream->send(std::string(buffer.data(),
-                                   static_cast<std::size_t>(got)))) {
+      if (*read == 0) {
+        break;
+      }
+      const std::string chunk(reinterpret_cast<const char *>(buffer.data()),
+                              *read);
+      if (!stream->send(chunk)) {
         session->context->cancel(CancelReason::ClientClosed);
         break;
       }
     }
     stream->close();
     stream.reset();
+    reader.reset();
     object.reset();
     self->finish(session);
   }).detach();
@@ -2039,19 +2109,24 @@ void ImageStreamer::Impl::pump_avif(
       // 先销毁 vips source，再读取/提交源缓存写对象。
       source.reset();
       self->drain_source_cache(session);
-      if (variant_commit) {
-        auto variant = session->variant_cache;
-        if (variant) {
+      auto writer = std::move(session->variant_writer);
+      auto variant = std::move(session->variant_cache);
+      if (variant_commit && writer && variant) {
+        const auto written = writer->finish();
+        if (!written) {
+          std::cerr << "image cache: variant finish failed\n";
+        } else {
           const auto committed = variant->commit();
           if (!committed) {
             log_cache_error("variant commit failed", committed.error());
-          } else if (*committed != ImageCacheCommit::Committed) {
-            std::cerr
-                << "image cache: variant skipped because it exceeds the limit\n";
+          } else if (*committed != cache::CacheCommit::Committed) {
+            std::cerr << "image cache: variant skipped because it exceeds the "
+                         "limit\n";
           }
         }
       }
-      session->variant_cache.reset();
+      writer.reset();
+      variant.reset();
       self->finish(session);
     };
 
@@ -2068,18 +2143,19 @@ void ImageStreamer::Impl::pump_avif(
       config.max_output_bytes = self->processing.animated_max_output_bytes;
 
       auto *stream_ptr = stream.get();
-      auto variant = session->variant_cache;
+      auto *writer_ptr = &session->variant_writer;
       auto cache_failed = std::make_shared<std::atomic<bool>>(false);
       const auto result = encode_animated_avif(
           image.get(), config,
           [session] { return session->context->cancelled(); },
-          [stream_ptr, variant, cache_failed](const void *data,
-                                              std::size_t size) {
-            if (variant && !cache_failed->load(std::memory_order_relaxed)) {
-              auto &out = variant->write();
-              out.write(static_cast<const char *>(data),
-                        static_cast<std::streamsize>(size));
-              if (!out.good()) {
+          [stream_ptr, writer_ptr, cache_failed](const void *data,
+                                                 std::size_t size) {
+            if (*writer_ptr && !cache_failed->load(std::memory_order_relaxed)) {
+              auto written =
+                  (*writer_ptr)
+                      ->write(std::span<const std::byte>(
+                          static_cast<const std::byte *>(data), size));
+              if (!written) {
                 cache_failed->store(true, std::memory_order_relaxed);
               }
             }
@@ -2119,7 +2195,7 @@ void ImageStreamer::Impl::pump_avif(
     auto *context = new TargetContext();
     context->stream = stream.get();
     context->request = session->context.get();
-    context->cache = session->variant_cache;
+    context->cache_writer = &session->variant_writer;
     g_signal_connect_data(target, "write", G_CALLBACK(target_write), context,
                           destroy_target_context, G_CONNECT_DEFAULT);
 
