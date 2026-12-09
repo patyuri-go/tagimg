@@ -305,24 +305,74 @@
             />
           </label>
 
-          <label class="field">
+          <div class="field">
             <span class="field-label">
-              实体 ID
-              <span class="hint">一行一个，1–20 个</span>
+              添加内容
+              <span id="add-source-hint" class="hint">上传图片</span>
             </span>
-            <textarea
-              id="add-entities"
-              rows="5"
-              spellcheck="false"
-              placeholder="66102173-d129-4b65-b104-d5ac5e44f493&#10;5afd15d5-4202-4967-a1ac-7a42737746e4"
-            ></textarea>
-          </label>
-          <p id="entity-count" class="hint entity-count"></p>
+            <div
+              class="mode-options source-options"
+              role="radiogroup"
+              aria-label="添加内容来源"
+            >
+              <label class="mode-option">
+                <input type="radio" name="add-source" value="entity" />
+                <span>实体 ID</span>
+              </label>
+              <label class="mode-option">
+                <input
+                  type="radio"
+                  name="add-source"
+                  value="upload"
+                  checked
+                />
+                <span>上传图片</span>
+              </label>
+            </div>
+
+            <div id="add-entity-panel" hidden>
+              <span class="hint">一行一个，1–200 个</span>
+              <textarea
+                id="add-entities"
+                rows="5"
+                spellcheck="false"
+                placeholder="66102173-d129-4b65-b104-d5ac5e44f493&#10;5afd15d5-4202-4967-a1ac-7a42737746e4"
+              ></textarea>
+              <p id="entity-count" class="hint entity-count"></p>
+            </div>
+
+            <div id="add-upload-panel">
+              <div
+                id="add-drop"
+                class="upload-drop"
+                tabindex="0"
+                role="button"
+                aria-label="选择或拖入图片"
+              >
+                <input
+                  id="add-files"
+                  type="file"
+                  accept="image/*"
+                  multiple
+                  hidden
+                />
+                <strong>拖入图片，或点击选择</strong>
+                <span class="hint">1–200 张，每张不超过 32 MiB</span>
+              </div>
+              <p id="add-file-count" class="hint"></p>
+              <ul id="add-file-list" class="upload-file-list"></ul>
+            </div>
+          </div>
+
+          <div id="add-progress" class="upload-progress" hidden>
+            <p id="add-progress-text" class="hint"></p>
+            <ul id="add-progress-list" class="upload-progress-list"></ul>
+          </div>
 
           <div class="field">
             <label class="field-label" for="add-tag-input">
               标签
-              <span class="hint">可选，应用到每个作品</span>
+              <span id="add-tag-hint" class="hint">可选，应用到每个作品</span>
             </label>
             <div class="tag-search dialog-tag-search">
               <input

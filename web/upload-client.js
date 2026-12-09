@@ -653,12 +653,23 @@ export async function uploadArtwork(input, options = {}) {
   const {
     concurrency = DEFAULT_CONCURRENCY,
     signal,
+    onImageStage,
     pollIntervalMs = DEFAULT_POLL_INTERVAL,
   } = options;
 
   const images = Array.isArray(input && input.images) ? input.images : [];
   const total = images.length;
   const emit = createProgressReporter(options, total);
+  const emitImageStage = (index, stage, error) => {
+    if (typeof onImageStage !== "function") {
+      return;
+    }
+    try {
+      onImageStage(index, stage, error);
+    } catch {
+      // 单图状态回调异常不应中断上传。
+    }
+  };
   // 非正数轮询间隔会形成忙循环，回退到默认值。
   const interval =
     Number(pollIntervalMs) > 0
@@ -689,11 +700,15 @@ export async function uploadArtwork(input, options = {}) {
 
     let completed = 0;
     await runPool(images, concurrency, async (image, index) => {
+      emitImageStage(index, "uploading");
       try {
         await uploadImage(task, index, image.file, { signal });
       } catch (error) {
-        throw withContext(error, { taskId, imageIndex: index });
+        const wrapped = withContext(error, { taskId, imageIndex: index });
+        emitImageStage(index, "failed", wrapped);
+        throw wrapped;
       }
+      emitImageStage(index, "uploaded");
       completed += 1;
       emit("uploading", completed, task);
     });

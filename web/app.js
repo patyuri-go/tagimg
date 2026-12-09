@@ -1,10 +1,20 @@
 import { createTagSearch } from "/tag-search.js";
+import { uploadArtwork, UploadClientError } from "/upload-client.js";
 
 (() => {
   "use strict";
 
   const PAGE_SIZE = 24;
   const MAX_ENTITIES = 200;
+  const MAX_UPLOAD_BYTES = 32 * 1024 * 1024;
+  const UPLOAD_STAGE_LABELS = {
+    waiting: "等待",
+    uploading: "上传中",
+    uploaded: "已上传",
+    committing: "提交中",
+    succeeded: "成功",
+    failed: "失败",
+  };
   // 扫描任务没有终态查询，靠轮询作品是否出现来判断完成。
   const SCAN_POLL_INTERVAL = 2500;
   const SCAN_POLL_ATTEMPTS = 24;
@@ -136,6 +146,20 @@ import { createTagSearch } from "/tag-search.js";
   const addTagInput = document.getElementById("add-tag-input");
   const addTagSuggest = document.getElementById("add-tag-suggest");
   const addTagStage = document.getElementById("add-tag-stage");
+  const addTagHint = document.getElementById("add-tag-hint");
+  const addSourceInputs = Array.from(
+    document.querySelectorAll('input[name="add-source"]'),
+  );
+  const addSourceHint = document.getElementById("add-source-hint");
+  const addEntityPanel = document.getElementById("add-entity-panel");
+  const addUploadPanel = document.getElementById("add-upload-panel");
+  const addDrop = document.getElementById("add-drop");
+  const addFilesInput = document.getElementById("add-files");
+  const addFileList = document.getElementById("add-file-list");
+  const addFileCount = document.getElementById("add-file-count");
+  const addProgress = document.getElementById("add-progress");
+  const addProgressText = document.getElementById("add-progress-text");
+  const addProgressList = document.getElementById("add-progress-list");
 
   const selectionCard = document.getElementById("artwork-selection-card");
   const selectionCount = document.getElementById("artwork-selection-count");
@@ -223,6 +247,10 @@ import { createTagSearch } from "/tag-search.js";
   const excludeTags = [];
   let includeMode = "ALL";
   const addTags = [];
+  // 上传模式下已选择的图片，按选择顺序保存；首张作为作品封面。
+  const selectedAddFiles = [];
+  let addUploading = false;
+  let addNeedsRefresh = false;
 
   function setStatus(text, kind) {
     status.textContent = text || "";
@@ -1363,6 +1391,465 @@ import { createTagSearch } from "/tag-search.js";
     addError.hidden = !message;
   }
 
+  function currentAddSource() {
+    const checked = addSourceInputs.find((item) => item.checked);
+    return checked ? checked.value : "upload";
+  }
+
+  function isUploadSource() {
+    return currentAddSource() === "upload";
+  }
+
+  function updateAddSource() {
+    const upload = isUploadSource();
+    addEntityPanel.hidden = upload;
+    addUploadPanel.hidden = !upload;
+    updateAddMode();
+  }
+
+  function formatBytes(bytes) {
+    if (!Number.isFinite(bytes) || bytes <= 0) {
+      return "0 B";
+    }
+    if (bytes < 1024) {
+      return `${bytes} B`;
+    }
+    if (bytes < 1024 * 1024) {
+      return `${(bytes / 1024).toFixed(1)} KiB`;
+    }
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+  }
+
+  function fileIdentity(file) {
+    return `${file.name}\u0000${file.size}\u0000${file.lastModified}`;
+  }
+
+  function isImageFile(file) {
+    return !file.type || file.type.startsWith("image/");
+  }
+
+  function decodeImageDimensions(url) {
+    return new Promise((resolve) => {
+      const image = new Image();
+      image.onload = () => {
+        resolve(
+          image.naturalWidth > 0 && image.naturalHeight > 0
+            ? { width: image.naturalWidth, height: image.naturalHeight }
+            : null,
+        );
+      };
+      image.onerror = () => resolve(null);
+      image.src = url;
+    });
+  }
+
+  function renderAddFiles() {
+    addFileList.textContent = "";
+    if (selectedAddFiles.length === 0) {
+      addFileList.hidden = true;
+      addFileCount.textContent = "未选择图片";
+      return;
+    }
+
+    addFileList.hidden = false;
+    const coverHint =
+      currentAddMode() === "oneimg" ? "" : "，首张作为封面";
+    addFileCount.textContent = `已选择 ${selectedAddFiles.length} 张${coverHint}`;
+
+    for (const entry of selectedAddFiles) {
+      const item = document.createElement("li");
+      item.className = "upload-file";
+
+      const thumb = document.createElement("img");
+      thumb.className = "upload-file-thumb";
+      thumb.src = entry.url;
+      thumb.alt = entry.file.name;
+      thumb.loading = "lazy";
+
+      const meta = document.createElement("div");
+      meta.className = "upload-file-meta";
+      const name = document.createElement("span");
+      name.className = "upload-file-name";
+      name.textContent = entry.file.name;
+      const size = document.createElement("span");
+      size.className = "hint";
+      size.textContent = formatBytes(entry.file.size);
+      meta.append(name, size);
+
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "icon-button upload-file-remove";
+      remove.textContent = "×";
+      remove.title = "移除这张图片";
+      remove.disabled = addUploading;
+      remove.addEventListener("click", () => removeAddFile(entry));
+
+      item.append(thumb, meta, remove);
+      addFileList.append(item);
+    }
+  }
+
+  function addFilesToSelection(fileList) {
+    const files = Array.from(fileList || []);
+    if (files.length === 0) {
+      return;
+    }
+
+    let duplicates = 0;
+    let rejectedType = 0;
+    let rejectedSize = 0;
+    let overflow = 0;
+
+    for (const file of files) {
+      if (selectedAddFiles.length >= MAX_ENTITIES) {
+        overflow += 1;
+        continue;
+      }
+      if (!isImageFile(file)) {
+        rejectedType += 1;
+        continue;
+      }
+      if (file.size > MAX_UPLOAD_BYTES) {
+        rejectedSize += 1;
+        continue;
+      }
+      const key = fileIdentity(file);
+      if (selectedAddFiles.some((entry) => entry.key === key)) {
+        duplicates += 1;
+        continue;
+      }
+
+      const entry = {
+        file,
+        key,
+        url: URL.createObjectURL(file),
+        dimensions: null,
+        dimensionsPromise: null,
+        stage: "waiting",
+        error: null,
+        progressRow: null,
+        progressBadge: null,
+      };
+      entry.dimensionsPromise = decodeImageDimensions(entry.url).then(
+        (dimensions) => {
+          entry.dimensions = dimensions;
+        },
+      );
+      selectedAddFiles.push(entry);
+    }
+
+    renderAddFiles();
+    const messages = [];
+    if (duplicates > 0) {
+      messages.push(`已忽略 ${duplicates} 张重复图片`);
+    }
+    if (rejectedType > 0) {
+      messages.push(`已忽略 ${rejectedType} 张非图片文件`);
+    }
+    if (rejectedSize > 0) {
+      messages.push(`已忽略 ${rejectedSize} 张超过 32 MiB 的图片`);
+    }
+    if (overflow > 0) {
+      messages.push(`最多 ${MAX_ENTITIES} 张，已忽略 ${overflow} 张`);
+    }
+    showAddError(messages.join("；"));
+  }
+
+  function removeAddFile(entry) {
+    if (addUploading) {
+      return;
+    }
+    const index = selectedAddFiles.indexOf(entry);
+    if (index < 0) {
+      return;
+    }
+    selectedAddFiles.splice(index, 1);
+    URL.revokeObjectURL(entry.url);
+    renderAddFiles();
+  }
+
+  function clearAddFiles() {
+    for (const entry of selectedAddFiles) {
+      URL.revokeObjectURL(entry.url);
+    }
+    selectedAddFiles.length = 0;
+    renderAddFiles();
+  }
+
+  function renderAddProgress() {
+    addProgressList.textContent = "";
+    for (const entry of selectedAddFiles) {
+      const item = document.createElement("li");
+      item.className = "upload-progress-item";
+      item.dataset.stage = entry.stage;
+
+      const name = document.createElement("span");
+      name.className = "upload-progress-name";
+      name.textContent = entry.file.name;
+
+      const badge = document.createElement("span");
+      badge.className = `upload-stage stage-${entry.stage}`;
+      badge.textContent = UPLOAD_STAGE_LABELS[entry.stage] || entry.stage;
+
+      item.append(name, badge);
+      entry.progressRow = item;
+      entry.progressBadge = badge;
+      addProgressList.append(item);
+    }
+    addProgress.hidden = selectedAddFiles.length === 0;
+  }
+
+  function setEntryStage(entry, stage, error) {
+    entry.stage = stage;
+    entry.error = error || null;
+    if (!entry.progressRow) {
+      return;
+    }
+    entry.progressRow.dataset.stage = stage;
+    if (entry.progressBadge) {
+      entry.progressBadge.className = `upload-stage stage-${stage}`;
+      entry.progressBadge.textContent =
+        UPLOAD_STAGE_LABELS[stage] || stage;
+    }
+    entry.progressRow.title = error && error.message ? error.message : "";
+  }
+
+  function clearAddProgress() {
+    addProgressList.textContent = "";
+    addProgressText.textContent = "";
+    addProgress.hidden = true;
+  }
+
+  function setAddBusy(busy) {
+    addUploading = busy;
+    addSubmit.disabled = busy;
+    addCancel.disabled = busy;
+    addClose.disabled = busy;
+    addSubmit.textContent = busy ? "上传中…" : "添加";
+    for (const input of [...addModeInputs, ...addSourceInputs]) {
+      input.disabled = busy;
+    }
+    addTitle.disabled = busy;
+    addDescription.disabled = busy;
+    addPublished.disabled = busy;
+    addEntities.disabled = busy;
+    addTagInput.disabled = busy;
+    addFilesInput.disabled = busy;
+    addDrop.classList.toggle("is-disabled", busy);
+    addDrop.tabIndex = busy ? -1 : 0;
+    addTagStage.classList.toggle("is-disabled", busy);
+    renderAddFiles();
+  }
+
+  function uploadErrorMessage(error) {
+    if (error instanceof UploadClientError && error.code === "IMAGE_TOO_LARGE") {
+      return "图片超过 32 MiB";
+    }
+    return (error && error.message) || "上传失败";
+  }
+
+  function fileTitle(file) {
+    const name = file && file.name ? file.name : "";
+    const dot = name.lastIndexOf(".");
+    return dot > 0 ? name.slice(0, dot) : name;
+  }
+
+  function makeUploadImage(entry, tagRefs) {
+    const image = { file: entry.file, tags: tagRefs };
+    if (entry.dimensions) {
+      image.dimensions = entry.dimensions;
+    }
+    if (entry.file.type) {
+      image.mimeType = entry.file.type;
+    }
+    return image;
+  }
+
+  function updateArtworkProgress(payload, total) {
+    if (payload.phase === "creating") {
+      addProgressText.textContent = "正在创建上传任务…";
+    } else if (payload.phase === "uploading") {
+      addProgressText.textContent = `已上传 ${payload.completed}/${total}`;
+    } else if (payload.phase === "waiting-ready") {
+      addProgressText.textContent = "正在等待图片处理…";
+    } else if (payload.phase === "submitting") {
+      addProgressText.textContent = "正在提交入库…";
+      for (const entry of selectedAddFiles) {
+        if (entry.stage !== "failed") {
+          setEntryStage(entry, "committing");
+        }
+      }
+    } else if (payload.phase === "waiting-result") {
+      addProgressText.textContent = "正在等待入库结果…";
+    }
+  }
+
+  function updateSingleProgress(payload, entry, index, total) {
+    const prefix = `第 ${index + 1}/${total} 张`;
+    if (payload.phase === "creating") {
+      addProgressText.textContent = `${prefix}：创建任务…`;
+    } else if (payload.phase === "uploading") {
+      addProgressText.textContent = `${prefix}：上传中…`;
+    } else if (payload.phase === "waiting-ready") {
+      addProgressText.textContent = `${prefix}：处理中…`;
+    } else if (payload.phase === "submitting") {
+      setEntryStage(entry, "committing");
+      addProgressText.textContent = `${prefix}：提交中…`;
+    } else if (payload.phase === "waiting-result") {
+      addProgressText.textContent = `${prefix}：等待入库…`;
+    }
+  }
+
+  async function submitUploadAdd(mode, title) {
+    if (selectedAddFiles.length === 0) {
+      showAddError("请选择至少一张图片");
+      addDrop.focus();
+      return;
+    }
+
+    const published = addPublished.value.trim();
+    if (
+      mode === "artwork" &&
+      published !== "" &&
+      !TIMESTAMP_PATTERN.test(published)
+    ) {
+      showAddError("发布时间格式应为 RFC3339，例如 2026-04-05T06:07:08Z");
+      addPublished.focus();
+      return;
+    }
+
+    const description = addDescription.value.trim();
+    const tagRefs = addTags.map((tag) => ({ id: tag.id }));
+    const artworkBase = {};
+    if (description !== "") {
+      artworkBase.description = description;
+    }
+    if (mode === "artwork" && published !== "") {
+      artworkBase.publishedAt = published;
+    }
+
+    setAddBusy(true);
+    renderAddProgress();
+    addProgress.hidden = false;
+    addProgressText.textContent =
+      mode === "oneimg" ? "准备上传…" : "正在创建上传任务…";
+
+    let uploadFailed = false;
+    try {
+      await Promise.all(
+        selectedAddFiles.map((entry) =>
+          entry.dimensionsPromise.catch(() => null),
+        ),
+      );
+
+      if (mode === "artwork") {
+        const images = selectedAddFiles.map((entry) =>
+          makeUploadImage(entry, tagRefs),
+        );
+        const { result } = await uploadArtwork(
+          { artwork: { title, ...artworkBase }, images },
+          {
+            onProgress: (payload) => updateArtworkProgress(payload, images.length),
+            onImageStage: (index, stage, error) => {
+              if (uploadFailed) {
+                return;
+              }
+              const entry = selectedAddFiles[index];
+              if (entry) {
+                setEntryStage(entry, stage, error);
+              }
+            },
+          },
+        );
+        for (const entry of selectedAddFiles) {
+          setEntryStage(entry, "succeeded");
+        }
+        const count = result && Array.isArray(result.imageIds)
+          ? result.imageIds.length
+          : images.length;
+        addNeedsRefresh = false;
+        addDialog.close();
+        resetAddForm();
+        await search(true);
+        setStatus(`已上传并入库 ${count} 张`);
+        return;
+      }
+
+      const total = selectedAddFiles.length;
+      let succeeded = 0;
+      let processed = 0;
+      let failure = null;
+
+      while (selectedAddFiles.length > 0) {
+        const entry = selectedAddFiles[0];
+        const artwork = {
+          title: title || fileTitle(entry.file),
+          ...artworkBase,
+        };
+        addProgressText.textContent = `第 ${processed + 1}/${total} 张：准备上传…`;
+        try {
+          await uploadArtwork(
+            { artwork, images: [makeUploadImage(entry, tagRefs)] },
+            {
+              onProgress: (payload) =>
+                updateSingleProgress(payload, entry, processed, total),
+              onImageStage: (_index, stage, error) =>
+                setEntryStage(entry, stage, error),
+            },
+          );
+        } catch (error) {
+          failure = error;
+          setEntryStage(entry, "failed", error);
+          break;
+        }
+
+        setEntryStage(entry, "succeeded");
+        succeeded += 1;
+        processed += 1;
+        addNeedsRefresh = true;
+        const index = selectedAddFiles.indexOf(entry);
+        if (index >= 0) {
+          selectedAddFiles.splice(index, 1);
+          URL.revokeObjectURL(entry.url);
+        }
+        renderAddFiles();
+        renderAddProgress();
+      }
+
+      if (succeeded === 0) {
+        showAddError(uploadErrorMessage(failure) || "上传失败");
+        addProgressText.textContent = "上传失败，可重试";
+        return;
+      }
+      if (failure) {
+        showAddError(
+          `已成功 ${succeeded} 张，后续上传失败：${uploadErrorMessage(failure)}`,
+        );
+        addProgressText.textContent = "部分图片上传失败，可重试";
+        return;
+      }
+
+      addNeedsRefresh = false;
+      addDialog.close();
+      resetAddForm();
+      await search(true);
+      setStatus(`已上传并入库 ${succeeded} 张`);
+    } catch (error) {
+      if (mode === "artwork") {
+        uploadFailed = true;
+        for (const entry of selectedAddFiles) {
+          if (entry.stage !== "succeeded") {
+            setEntryStage(entry, "failed", error);
+          }
+        }
+      }
+      showAddError(uploadErrorMessage(error));
+      addProgressText.textContent = "上传失败，可重试";
+    } finally {
+      setAddBusy(false);
+    }
+  }
+
   function updateEntityCount() {
     const count = addEntities.value
       .split(/\r?\n/)
@@ -1408,23 +1895,49 @@ import { createTagSearch } from "/tag-search.js";
 
   function updateAddMode() {
     const oneImage = currentAddMode() === "oneimg";
-    addModeHint.textContent = oneImage
-      ? "每个实体生成一个独立作品"
-      : "所有实体合成一个作品";
-    addTitleHint.textContent = oneImage ? "可选，留空则用实体 ID" : "必填";
-    addTitle.placeholder = oneImage ? "留空则每个作品用实体 ID" : "作品标题";
+    const upload = isUploadSource();
+    if (oneImage) {
+      addModeHint.textContent = upload
+        ? "每张图片生成一个独立作品"
+        : "每个实体生成一个独立作品";
+      addTitleHint.textContent = upload
+        ? "可选，留空则用图片文件名"
+        : "可选，留空则用实体 ID";
+      addTitle.placeholder = upload
+        ? "留空则每个作品用文件名"
+        : "留空则每个作品用实体 ID";
+    } else {
+      addModeHint.textContent = upload
+        ? "所有图片合成一个作品"
+        : "所有实体合成一个作品";
+      addTitleHint.textContent = "必填";
+      addTitle.placeholder = "作品标题";
+    }
     addPublishedField.hidden = oneImage;
+    addSourceHint.textContent = upload
+      ? "上传图片并直接入库"
+      : "使用已有实体 ID";
+    addTagHint.textContent = upload
+      ? "可选，应用到每张图片"
+      : "可选，应用到每个作品";
+    if (selectedAddFiles.length > 0) {
+      renderAddFiles();
+    }
   }
 
   // 重置弹窗里除输入框以外的选择状态。
   function resetAddForm() {
     addForm.reset();
+    clearAddFiles();
+    clearAddProgress();
     addTags.length = 0;
     renderAddTags();
     addTagSuggestWidget.clearChosen();
     addTagSuggestWidget.close();
     updateEntityCount();
-    updateAddMode();
+    updateAddSource();
+    setAddBusy(false);
+    showAddError("");
   }
 
   async function requestAddArtwork(inputVariables) {
@@ -1464,6 +1977,9 @@ import { createTagSearch } from "/tag-search.js";
 
   async function submitAdd(event) {
     event.preventDefault();
+    if (addUploading) {
+      return;
+    }
     showAddError("");
 
     const mode = currentAddMode();
@@ -1471,6 +1987,11 @@ import { createTagSearch } from "/tag-search.js";
     if (mode === "artwork" && title === "") {
       showAddError("请填写标题");
       addTitle.focus();
+      return;
+    }
+
+    if (isUploadSource()) {
+      await submitUploadAdd(mode, title);
       return;
     }
 
@@ -2049,18 +2570,94 @@ import { createTagSearch } from "/tag-search.js";
 
   addButton.addEventListener("click", () => {
     showAddError("");
-    updateAddMode();
+    resetAddForm();
     addDialog.showModal();
     addTitle.focus();
   });
 
-  addCancel.addEventListener("click", () => addDialog.close());
-  addClose.addEventListener("click", () => addDialog.close());
+  addCancel.addEventListener("click", () => {
+    if (!addUploading) {
+      addDialog.close();
+    }
+  });
+  addClose.addEventListener("click", () => {
+    if (!addUploading) {
+      addDialog.close();
+    }
+  });
 
   addDialog.addEventListener("click", (event) => {
     // 点到 dialog 本身说明点在遮罩上。
-    if (event.target === addDialog) {
+    if (event.target === addDialog && !addUploading) {
       addDialog.close();
+    }
+  });
+
+  addDialog.addEventListener("cancel", (event) => {
+    if (addUploading) {
+      event.preventDefault();
+    }
+  });
+
+  addDialog.addEventListener("close", () => {
+    const refresh = addNeedsRefresh;
+    addNeedsRefresh = false;
+    resetAddForm();
+    if (refresh) {
+      search(true);
+    }
+  });
+
+  for (const sourceInput of addSourceInputs) {
+    sourceInput.addEventListener("change", updateAddSource);
+  }
+
+  addFilesInput.addEventListener("click", (event) => {
+    event.stopPropagation();
+  });
+
+  addFilesInput.addEventListener("change", () => {
+    addFilesToSelection(addFilesInput.files);
+    addFilesInput.value = "";
+  });
+
+  addDrop.addEventListener("click", () => {
+    if (!addUploading) {
+      addFilesInput.click();
+    }
+  });
+
+  addDrop.addEventListener("keydown", (event) => {
+    if (addUploading) {
+      return;
+    }
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      addFilesInput.click();
+    }
+  });
+
+  for (const type of ["dragenter", "dragover"]) {
+    addDrop.addEventListener(type, (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!addUploading) {
+        addDrop.classList.add("dragover");
+      }
+    });
+  }
+
+  for (const type of ["dragleave", "drop"]) {
+    addDrop.addEventListener(type, (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      addDrop.classList.remove("dragover");
+    });
+  }
+
+  addDrop.addEventListener("drop", (event) => {
+    if (!addUploading && event.dataTransfer) {
+      addFilesToSelection(event.dataTransfer.files);
     }
   });
 
@@ -2072,7 +2669,8 @@ import { createTagSearch } from "/tag-search.js";
   renderStaging();
   syncTagsToUrl();
   renderAddTags();
-  updateAddMode();
+  renderAddFiles();
+  updateAddSource();
   bindSelectionUi();
   search(true);
 })();
