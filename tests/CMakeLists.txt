@@ -113,3 +113,14 @@ target_link_libraries(tagimg_job_test PRIVATE
     GTest::gtest
 )
 gtest_discover_tests(tagimg_job_test)
+
+add_executable(tagimg_upload_test
+    upload/upload_task_test.cpp
+    support/main_vips.cpp
+)
+target_link_libraries(tagimg_upload_test PRIVATE
+    tagimg_upload
+    GTest::gmock
+    GTest::gtest
+)
+gtest_discover_tests(tagimg_upload_test)

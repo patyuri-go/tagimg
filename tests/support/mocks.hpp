@@ -12,6 +12,7 @@
 #include "ai/health_interface.hpp"
 #include "ai/tagger_interface.hpp"
 #include "db/tagimg_repository_interface.hpp"
+#include "db/uploaded_artwork_writer.hpp"
 
 namespace tagimg::test {
 
@@ -22,6 +23,7 @@ namespace tagimg::test {
 using LookupResult = Result<std::optional<std::string>, TagimgRepositoryError>;
 using ExistsResult = Result<bool, TagimgRepositoryError>;
 using SavedResult = Result<SavedArtwork, TagimgRepositoryError>;
+using UploadedSavedResult = Result<SavedArtwork, TagimgRepositoryError>;
 using ArtworkResult =
     Result<std::optional<ArtworkSummary>, TagimgRepositoryError>;
 using CountResult = Result<std::size_t, TagimgRepositoryError>;
@@ -50,6 +52,12 @@ class MockArtworkReader : public IArtworkReader {
 public:
   MOCK_METHOD(ArtworkResult, find_artwork, (const std::string &artwork_id),
               (const, override));
+};
+
+class MockUploadedArtworkWriter : public IUploadedArtworkWriter {
+public:
+  MOCK_METHOD(UploadedSavedResult, save_uploaded_artwork,
+              (const UploadedArtworkInput &input), (const, override));
 };
 
 class MockRescanTransaction : public IRescanTransaction {
