@@ -26,6 +26,16 @@ target_link_libraries(tagimg_drogon_io_test PRIVATE
 )
 gtest_discover_tests(tagimg_drogon_io_test)
 
+add_executable(tagimg_http_test
+    http/upload_service_test.cpp
+)
+target_link_libraries(tagimg_http_test PRIVATE
+    tagimg_http
+    GTest::gmock
+    GTest::gtest_main
+)
+gtest_discover_tests(tagimg_http_test)
+
 add_executable(tagimg_io_test
     io/http_upload_test.cpp
     io/download_reader_test.cpp

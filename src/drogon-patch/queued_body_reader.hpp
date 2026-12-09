@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <deque>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -28,9 +29,15 @@ class QueuedBodyReader final
 public:
   static constexpr std::size_t kDefaultMaxBufferedBytes = 256 * 1024;
 
+  // finish 观察者：请求体正常结束或超限时回调一次。
+  // 参数分别是流错误（无错误为空）和是否因为超过 max_total_bytes 而结束。
+  using FinishObserver =
+      std::function<void(std::exception_ptr error, bool exceeded_limit)>;
+
   explicit QueuedBodyReader(
       drogon::RequestStreamPtr stream,
-      std::size_t max_buffered_bytes = kDefaultMaxBufferedBytes);
+      std::size_t max_buffered_bytes = kDefaultMaxBufferedBytes,
+      std::size_t max_total_bytes = 0);
   ~QueuedBodyReader() override;
 
   QueuedBodyReader(const QueuedBodyReader &) = delete;
@@ -38,6 +45,10 @@ public:
 
   // handler 里用法：stream->setStreamReader(reader->make_reader());
   drogon::RequestStreamReaderPtr make_reader();
+
+  // 设置结束观察者。应优先在开始接收数据前设置；如果流已经结束，
+  // 会立即回调一次。
+  void set_finish_observer(FinishObserver observer);
 
   [[nodiscard]] Result<std::size_t, io::ByteIoError>
   read(std::span<std::byte> buffer) override;
@@ -56,15 +67,20 @@ private:
   drogon::RequestStreamPtr stream_;
   const std::size_t max_buffered_bytes_;
   const std::size_t resume_threshold_;
+  const std::size_t max_total_bytes_;
 
   std::mutex mutex_;
   std::condition_variable cv_;
   std::deque<std::string> chunks_;
   std::size_t buffered_bytes_{0};
+  std::size_t received_bytes_{0};
   bool paused_{false};
   bool finished_{false};
   bool aborted_{false};
+  bool exceeded_limit_{false};
+  bool observer_called_{false};
   std::exception_ptr error_;
+  FinishObserver finish_observer_;
   std::thread::id reader_thread_;
 };
 

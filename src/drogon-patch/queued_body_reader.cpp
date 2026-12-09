@@ -8,9 +8,11 @@
 namespace tagimg {
 
 QueuedBodyReader::QueuedBodyReader(drogon::RequestStreamPtr stream,
-                                   std::size_t max_buffered_bytes)
+                                   std::size_t max_buffered_bytes,
+                                   std::size_t max_total_bytes)
     : stream_(std::move(stream)), max_buffered_bytes_(max_buffered_bytes),
-      resume_threshold_(max_buffered_bytes / 2) {
+      resume_threshold_(max_buffered_bytes / 2),
+      max_total_bytes_(max_total_bytes) {
   if (!stream_) {
     throw std::invalid_argument("QueuedBodyReader 需要非空的 RequestStream");
   }
@@ -26,6 +28,25 @@ drogon::RequestStreamReaderPtr QueuedBodyReader::make_reader() {
   return drogon::RequestStreamReader::newReader(
       [self](const char *data, std::size_t len) { self->on_data(data, len); },
       [self](std::exception_ptr error) { self->on_finish(std::move(error)); });
+}
+
+void QueuedBodyReader::set_finish_observer(FinishObserver observer) {
+  FinishObserver immediate;
+  std::exception_ptr error;
+  bool exceeded = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    finish_observer_ = std::move(observer);
+    if (finished_ && !observer_called_ && finish_observer_) {
+      observer_called_ = true;
+      immediate = finish_observer_;
+      error = error_;
+      exceeded = exceeded_limit_;
+    }
+  }
+  if (immediate) {
+    immediate(std::move(error), exceeded);
+  }
 }
 
 Result<std::size_t, io::ByteIoError>
@@ -48,6 +69,9 @@ QueuedBodyReader::read(std::span<std::byte> buffer) {
     return io::ByteIoError::Aborted;
   }
   if (chunks_.empty()) {
+    if (exceeded_limit_) {
+      return io::ByteIoError::TooLarge;
+    }
     if (error_) {
       return take_error_locked();
     }
@@ -105,34 +129,71 @@ void QueuedBodyReader::on_data(const char *data, std::size_t len) {
     return;
   }
 
+  FinishObserver observer;
+  bool notify_observer = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (aborted_ || finished_) {
       return;
     }
-    chunks_.emplace_back(data, len);
-    buffered_bytes_ += len;
 
-    if (!paused_ && buffered_bytes_ >= max_buffered_bytes_) {
-      paused_ = true;
-      // 在锁内调用，保证与 read() 里的 resume() 有明确的先后顺序；
-      // pause() 只停读当前连接，不会回调本对象。
-      stream_->pause();
+    if (max_total_bytes_ != 0 &&
+        (received_bytes_ > max_total_bytes_ ||
+         len > max_total_bytes_ - received_bytes_)) {
+      exceeded_limit_ = true;
+      finished_ = true;
+      received_bytes_ = max_total_bytes_;
+      chunks_.clear();
+      buffered_bytes_ = 0;
+      if (!paused_) {
+        paused_ = true;
+        // 停止继续读取该连接；剩余请求体在响应后由框架丢弃。
+        stream_->pause();
+      }
+      if (finish_observer_ && !observer_called_) {
+        observer_called_ = true;
+        observer = finish_observer_;
+        notify_observer = true;
+      }
+    } else {
+      received_bytes_ += len;
+      chunks_.emplace_back(data, len);
+      buffered_bytes_ += len;
+
+      if (!paused_ && buffered_bytes_ >= max_buffered_bytes_) {
+        paused_ = true;
+        // 在锁内调用，保证与 read() 里的 resume() 有明确的先后顺序；
+        // pause() 只停读当前连接，不会回调本对象。
+        stream_->pause();
+      }
     }
   }
   cv_.notify_all();
+  if (notify_observer) {
+    observer(nullptr, true);
+  }
 }
 
 void QueuedBodyReader::on_finish(std::exception_ptr error) {
+  FinishObserver observer;
+  bool notify_observer = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (aborted_ || finished_) {
       return;
     }
     finished_ = true;
-    error_ = std::move(error);
+    error_ = error;
+    if (finish_observer_ && !observer_called_) {
+      observer_called_ = true;
+      observer = finish_observer_;
+      notify_observer = true;
+    }
   }
   cv_.notify_all();
+  if (notify_observer) {
+    observer(std::move(error), false);
+  }
 }
 
 io::ByteIoError QueuedBodyReader::take_error_locked() const {

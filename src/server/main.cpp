@@ -20,9 +20,12 @@
 #include "http/api_service.hpp"
 #include "http/image_stream.hpp"
 #include "http/request_context.hpp"
+#include "http/upload_service.hpp"
 #include "image/image_processor.hpp"
 #include "io/http_download_reader.hpp"
 #include "job/service_runtime.hpp"
+#include "storage/storage_writer.hpp"
+#include "upload/upload_task_manager.hpp"
 
 namespace {
 
@@ -249,6 +252,52 @@ int main() {
       config->http.image_mode, image_processing, connection_registry,
       image_cache);
 
+  // 上传任务管理器是可选的：storage_id 为空时完全不启用上传入口，
+  // 读接口和现有任务不受影响。
+  std::shared_ptr<tagimg::upload::IUploadTaskManager> upload_manager;
+  if (!config->storage.storage_id.empty()) {
+    if (!image_cache || !image_cache->enabled()) {
+      std::cerr << "upload requires an enabled image cache" << std::endl;
+      return 2;
+    }
+
+    tagimg::storage::StorageWriterConfig storage_config;
+    storage_config.base_url = tagimg::storage_base_url(config->storage);
+    storage_config.storage_id = config->storage.storage_id;
+    storage_config.connect_timeout_seconds =
+        config->storage.connect_timeout_seconds;
+    storage_config.total_timeout_seconds = config->storage.total_timeout_seconds;
+    storage_config.max_upload_bytes = config->storage.max_upload_bytes;
+
+    auto storage_factory =
+        std::shared_ptr<tagimg::storage::IStorageWriterFactory>(
+            tagimg::storage::make_storage_writer_factory(
+                std::move(storage_config)));
+
+    tagimg::upload::UploadTaskManagerConfig upload_config;
+    upload_config.max_image_bytes = config->storage.max_upload_bytes;
+
+    tagimg::upload::UploadTaskManagerDeps upload_deps;
+    upload_deps.artwork_writer = tagimg_repository_shared;
+    upload_deps.tagger = tagger;
+    upload_deps.embedder = embedder;
+    upload_deps.storage_factory = std::move(storage_factory);
+    upload_deps.image_cache = image_cache;
+
+    auto made_manager = tagimg::upload::make_upload_task_manager(
+        upload_config, std::move(upload_deps));
+    if (!made_manager) {
+      std::cerr << "upload manager error: "
+                << static_cast<int>(made_manager.error()) << std::endl;
+      return 2;
+    }
+    upload_manager =
+        std::shared_ptr<tagimg::upload::IUploadTaskManager>(
+            std::move(*made_manager));
+    std::cout << "upload enabled: max image bytes "
+              << upload_config.max_image_bytes << std::endl;
+  }
+
   // 扫描任务由 REST 与 GraphQL 共用同一个服务实例。
   tagimg::JobServices services;
   services.image_lookup = tagimg_repository_shared;
@@ -266,7 +315,13 @@ int main() {
   auto service = std::make_shared<tagimg::ApiService>(runtime);
   auto graphql_service = std::make_shared<tagimg::GraphQLService>(
       runtime, tagimg_repository_shared, embedder, connection_registry,
-      default_excluded_tag_ids);
+      default_excluded_tag_ids, upload_manager);
+
+  std::shared_ptr<tagimg::UploadService> upload_service;
+  if (upload_manager) {
+    upload_service = std::make_shared<tagimg::UploadService>(
+        upload_manager, config->storage.max_upload_bytes);
+  }
 
   drogon::app().registerHandler(
       "/api/v1",
@@ -294,6 +349,21 @@ int main() {
         graphql_service->handle(request, std::move(callback));
       },
       {drogon::Post});
+
+  if (upload_service) {
+    drogon::app().registerHandler(
+        "/api/v1/uploads/{string taskId}/images/{string index}",
+        [upload_service](
+            const drogon::HttpRequestPtr &request,
+            drogon::RequestStreamPtr &&stream,
+            std::function<void(const drogon::HttpResponsePtr &)> &&callback,
+            std::string task_id, std::string index) {
+          upload_service->handle_put(request, std::move(stream),
+                                     std::move(callback), std::move(task_id),
+                                     std::move(index));
+        },
+        {drogon::Put});
+  }
 
   drogon::app().registerHandler(
       "/api/v1/image/{string imageId}",
@@ -338,7 +408,16 @@ int main() {
     std::cerr << "web directory not found: " << web_dir << std::endl;
   }
 
-  drogon::app().setClientMaxBodySize(1024 * 1024);
+  constexpr std::size_t kControlBodyLimit = 1024 * 1024;
+  if (upload_manager) {
+    // 二进制上传走流式读取，但仍需要让 Drogon 允许超过 1 MiB 的连接
+    // 请求体；真正的上限由任务和 upload service 再次校验。
+    drogon::app().setClientMaxBodySize(config->storage.max_upload_bytes +
+                                       kControlBodyLimit);
+    drogon::app().enableRequestStream(true);
+  } else {
+    drogon::app().setClientMaxBodySize(kControlBodyLimit);
+  }
   // 连接断开时取消该连接上仍在排队/执行中的请求。
   drogon::app().setConnectionCallback(
       [connection_registry](const trantor::TcpConnectionPtr &connection) {

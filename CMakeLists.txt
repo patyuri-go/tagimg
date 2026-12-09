@@ -213,6 +213,7 @@ add_library(tagimg_http STATIC
     src/http/api_service.cpp
     src/http/image_stream.cpp
     src/http/json_helpers.cpp
+    src/http/upload_service.cpp
 )
 target_include_directories(tagimg_http PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -223,6 +224,7 @@ target_link_libraries(tagimg_http PUBLIC
     tagimg_image
     tagimg_job
     tagimg_request
+    tagimg_upload
     Drogon::Drogon
     nlohmann_json::nlohmann_json
 )
@@ -246,6 +248,10 @@ add_library(tagimg_graphql STATIC
     src/graphql/TagTreeMatchObject.cpp
     src/graphql/TagTreeNodeObject.cpp
     src/graphql/TagimgSchema.cpp
+    src/graphql/UploadImageSlotObject.cpp
+    src/graphql/UploadResultObject.cpp
+    src/graphql/UploadTaskErrorObject.cpp
+    src/graphql/UploadTaskObject.cpp
     src/graphql/graphql_service.cpp
 )
 target_include_directories(tagimg_graphql PUBLIC

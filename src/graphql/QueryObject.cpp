@@ -11,6 +11,7 @@
 #include "TagTreeNodeObject.h"
 #include "TagTreeMatchObject.h"
 #include "OrphanImageConnectionObject.h"
+#include "UploadTaskObject.h"
 
 #include "graphqlservice/internal/Introspection.h"
 
@@ -53,6 +54,7 @@ service::ResolverMap Query::getResolvers() const noexcept
 		{ R"gql(__schema)gql"sv, [this](service::ResolverParams&& params) { return resolve_schema(std::move(params)); } },
 		{ R"gql(artworks)gql"sv, [this](service::ResolverParams&& params) { return resolveArtworks(std::move(params)); } },
 		{ R"gql(__typename)gql"sv, [this](service::ResolverParams&& params) { return resolve_typename(std::move(params)); } },
+		{ R"gql(uploadTask)gql"sv, [this](service::ResolverParams&& params) { return resolveUploadTask(std::move(params)); } },
 		{ R"gql(tagChildren)gql"sv, [this](service::ResolverParams&& params) { return resolveTagChildren(std::move(params)); } },
 		{ R"gql(orphanImages)gql"sv, [this](service::ResolverParams&& params) { return resolveOrphanImages(std::move(params)); } },
 		{ R"gql(tagTreeSearch)gql"sv, [this](service::ResolverParams&& params) { return resolveTagTreeSearch(std::move(params)); } }
@@ -291,6 +293,18 @@ service::AwaitableResolver Query::resolveOrphanImages(service::ResolverParams&& 
 	return service::ModifiedResult<OrphanImageConnection>::convert(std::move(result), std::move(params));
 }
 
+service::AwaitableResolver Query::resolveUploadTask(service::ResolverParams&& params) const
+{
+	auto argTaskId = service::ModifiedArgument<response::IdType>::require("taskId", params.arguments);
+	std::unique_lock resolverLock(_resolverMutex);
+	service::SelectionSetParams selectionSetParams { static_cast<const service::SelectionSetParams&>(params) };
+	auto directives = std::move(params.fieldDirectives);
+	auto result = _pimpl->getUploadTask(service::FieldParams { std::move(selectionSetParams), std::move(directives) }, std::move(argTaskId));
+	resolverLock.unlock();
+
+	return service::ModifiedResult<UploadTask>::convert<service::TypeModifier::Nullable>(std::move(result), std::move(params));
+}
+
 service::AwaitableResolver Query::resolve_typename(service::ResolverParams&& params) const
 {
 	return service::Result<std::string>::convert(std::string{ R"gql(Query)gql" }, std::move(params));
@@ -386,6 +400,9 @@ parentId 为 null 时列出所有顶层标签；没有子标签时返回空数�
 			schema::InputValue::Make(R"gql(limit)gql"sv, R"md(每页数量，1 到 100。)md"sv, schema->LookupType(R"gql(Int)gql"sv), R"gql(24)gql"sv),
 			schema::InputValue::Make(R"gql(offset)gql"sv, R"md(跳过数量，0 到 10000。)md"sv, schema->LookupType(R"gql(Int)gql"sv), R"gql(0)gql"sv),
 			schema::InputValue::Make(R"gql(includeTotal)gql"sv, R"md(是否统计总数；为 true 时 total 才有值。)md"sv, schema->LookupType(R"gql(Boolean)gql"sv), R"gql(false)gql"sv)
+		}),
+		schema::Field::Make(R"gql(uploadTask)gql"sv, R"md(按任务 ID 查询上传任务；未知、已淘汰或进程重启后的任务返回 null。)md"sv, std::nullopt, schema->LookupType(R"gql(UploadTask)gql"sv), {
+			schema::InputValue::Make(R"gql(taskId)gql"sv, R"md()md"sv, schema->WrapType(introspection::TypeKind::NON_NULL, schema->LookupType(R"gql(ID)gql"sv)), R"gql()gql"sv)
 		})
 	});
 }

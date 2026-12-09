@@ -366,6 +366,14 @@ void ApiService::handle_rpc(
                       drogon::k415UnsupportedMediaType));
     return;
   }
+  if (request->body().size() > kMaxBodyBytes) {
+    callback(json_response(
+        envelope(std::nullopt, nullptr,
+                 single_error(error_object("INVALID_ARGUMENT",
+                                           "request body exceeds 1 MiB"))),
+        drogon::k413RequestEntityTooLarge));
+    return;
+  }
 
   Json root;
   try {

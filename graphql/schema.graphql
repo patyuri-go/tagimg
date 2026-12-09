@@ -133,6 +133,9 @@ type Query {
     "是否统计总数；为 true 时 total 才有值。"
     includeTotal: Boolean = false
   ): OrphanImageConnection!
+
+  "按任务 ID 查询上传任务；未知、已淘汰或进程重启后的任务返回 null。"
+  uploadTask(taskId: ID!): UploadTask
 }
 
 "作品过滤条件。"
@@ -539,6 +542,84 @@ input UpdateTagInput {
   clearParent: Boolean = false
 }
 
+"上传任务状态。"
+enum UploadTaskState {
+  CREATED
+  WRITING
+  READY
+  SUBMITTING
+  SUCCEEDED
+  FAILED
+}
+
+"一张图片在上传任务中的槽位。"
+type UploadImageSlot {
+  "图片在任务内的下标，0..imageCount-1。"
+  index: Int!
+  "同源二进制上传路径。"
+  uploadUrl: String!
+}
+
+"上传完成后的结果。"
+type UploadResult {
+  artworkId: ID!
+  imageIds: [ID!]!
+  scannedTagCount: Int!
+}
+
+"上传任务失败信息。"
+type UploadTaskError {
+  "SCREAMING_SNAKE_CASE 错误码。"
+  code: String!
+  "能归因到某张图片时的下标。"
+  imageIndex: Int
+  "诊断信息，不是面向最终用户的文案。"
+  message: String!
+}
+
+"一次上传任务。"
+type UploadTask {
+  id: ID!
+  state: UploadTaskState!
+  imageCount: Int!
+  images: [UploadImageSlot!]!
+  result: UploadResult
+  error: UploadTaskError
+}
+
+input UploadDimensionsInput {
+  width: Int!
+  height: Int!
+}
+
+input UploadTagInput {
+  "已有标签 ID；与 name/category 二选一。"
+  id: ID
+  "新标签标准名；与 id 二选一。"
+  name: String
+  "新标签分类名，写入 wd14scan 下的分类；与 id 二选一。"
+  category: String
+}
+
+input UploadArtworkInput {
+  title: String
+  description: String
+  publishedAt: String
+}
+
+input UploadImageInput {
+  tags: [UploadTagInput!] = []
+  dimensions: UploadDimensionsInput
+  frameCount: Int
+  mimeType: String
+  takenAt: String
+}
+
+input CreateUploadTaskInput {
+  artwork: UploadArtworkInput!
+  images: [UploadImageInput!]!
+}
+
 "根变更类型。"
 type Mutation {
   """
@@ -622,4 +703,10 @@ type Mutation {
   与标签的关联，不删除标签本身。
   """
   updateImages(input: UpdateImagesInput!): Int!
+
+  "创建一个上传任务；每张图片分配固定槽位和上传 URL。"
+  createUploadTask(input: CreateUploadTaskInput!): UploadTask!
+
+  "提交上传任务；调用方应先轮询到 READY。"
+  submitUploadTask(taskId: ID!): UploadTask!
 }

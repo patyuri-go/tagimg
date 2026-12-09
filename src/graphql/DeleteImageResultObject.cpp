@@ -36,9 +36,9 @@ service::TypeNames DeleteImageResult::getTypeNames() const noexcept
 service::ResolverMap DeleteImageResult::getResolvers() const noexcept
 {
 	return {
-		{ R"gql(deletedCount)gql"sv, [this](service::ResolverParams&& params) { return resolveDeletedCount(std::move(params)); } },
 		{ R"gql(__typename)gql"sv, [this](service::ResolverParams&& params) { return resolve_typename(std::move(params)); } },
-		{ R"gql(missingIds)gql"sv, [this](service::ResolverParams&& params) { return resolveMissingIds(std::move(params)); } }
+		{ R"gql(missingIds)gql"sv, [this](service::ResolverParams&& params) { return resolveMissingIds(std::move(params)); } },
+		{ R"gql(deletedCount)gql"sv, [this](service::ResolverParams&& params) { return resolveDeletedCount(std::move(params)); } }
 	};
 }
 
@@ -84,8 +84,8 @@ service::AwaitableResolver DeleteImageResult::resolve_typename(service::Resolver
 void AddDeleteImageResultDetails(const std::shared_ptr<schema::ObjectType>& typeDeleteImageResult, const std::shared_ptr<schema::Schema>& schema)
 {
 	typeDeleteImageResult->AddFields({
-		schema::Field::Make(R"gql(deletedCount)gql"sv, R"md(实际删除的图片数量。)md"sv, std::nullopt, schema->WrapType(introspection::TypeKind::NON_NULL, schema->LookupType(R"gql(Int)gql"sv))),
-		schema::Field::Make(R"gql(missingIds)gql"sv, R"md(请求中不存在、因此未删除的图片 ID。)md"sv, std::nullopt, schema->WrapType(introspection::TypeKind::NON_NULL, schema->WrapType(introspection::TypeKind::LIST, schema->WrapType(introspection::TypeKind::NON_NULL, schema->LookupType(R"gql(ID)gql"sv)))))
+		schema::Field::Make(R"gql(deletedCount)gql"sv, R"md(实际删除的图片数量；不存在的图片不计入。)md"sv, std::nullopt, schema->WrapType(introspection::TypeKind::NON_NULL, schema->LookupType(R"gql(Int)gql"sv))),
+		schema::Field::Make(R"gql(missingIds)gql"sv, R"md(请求中不存在、因此没有删除的图片 ID，按请求顺序返回。)md"sv, std::nullopt, schema->WrapType(introspection::TypeKind::NON_NULL, schema->WrapType(introspection::TypeKind::LIST, schema->WrapType(introspection::TypeKind::NON_NULL, schema->LookupType(R"gql(ID)gql"sv)))))
 	});
 }
 

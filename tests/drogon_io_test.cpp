@@ -187,3 +187,71 @@ TEST(QueuedBodyReader, ToStringNamesDisconnected) {
             "Disconnected")
       << "Disconnected 名称";
 }
+
+// 7. 总大小超限：停止入队、暂停连接，read() 返回 TooLarge。
+TEST(QueuedBodyReader, RejectsBodyOverTotalLimit) {
+  auto stream = std::make_shared<FakeStream>();
+  auto body = std::make_shared<QueuedBodyReader>(stream, 64, 5);
+  body->on_data("abc", 3);
+  EXPECT_EQ(read_string(*body, 3), "abc");
+
+  body->on_data("def", 3);
+  EXPECT_EQ(stream->pause_calls.load(), 1) << "超限时暂停连接";
+
+  ByteIoError error = ByteIoError::Io;
+  const auto text = read_string(*body, 4, &error);
+  EXPECT_TRUE(text.empty());
+  EXPECT_EQ(error, ByteIoError::TooLarge) << "超限后 read 返回 TooLarge";
+}
+
+// 8. finish 观察者：正常结束回调一次，参数无错误且未超限。
+TEST(QueuedBodyReader, FinishObserverReportsNormalEnd) {
+  auto stream = std::make_shared<FakeStream>();
+  auto body = std::make_shared<QueuedBodyReader>(stream, 64);
+  int calls = 0;
+  bool saw_error = true;
+  bool saw_exceeded = true;
+  body->set_finish_observer([&](std::exception_ptr error, bool exceeded) {
+    ++calls;
+    saw_error = static_cast<bool>(error);
+    saw_exceeded = exceeded;
+  });
+  body->on_finish(nullptr);
+  body->on_finish(nullptr);
+  EXPECT_EQ(calls, 1) << "结束只回调一次";
+  EXPECT_FALSE(saw_error);
+  EXPECT_FALSE(saw_exceeded);
+}
+
+// 9. finish 观察者：超限时立即回调，标记 exceeded_limit。
+TEST(QueuedBodyReader, FinishObserverReportsExceededLimit) {
+  auto stream = std::make_shared<FakeStream>();
+  auto body = std::make_shared<QueuedBodyReader>(stream, 64, 4);
+  int calls = 0;
+  bool saw_exceeded = false;
+  body->set_finish_observer([&](std::exception_ptr error, bool exceeded) {
+    ++calls;
+    EXPECT_FALSE(error);
+    saw_exceeded = exceeded;
+  });
+  body->on_data("abcde", 5);
+  body->on_finish(nullptr);
+  EXPECT_EQ(calls, 1);
+  EXPECT_TRUE(saw_exceeded);
+}
+
+// 10. finish 观察者：结束后再设置也能收到一次回调。
+TEST(QueuedBodyReader, FinishObserverSetAfterEndFiresImmediately) {
+  auto stream = std::make_shared<FakeStream>();
+  auto body = std::make_shared<QueuedBodyReader>(stream, 64);
+  body->on_finish(std::make_exception_ptr(std::runtime_error("boom")));
+  int calls = 0;
+  bool saw_error = false;
+  body->set_finish_observer([&](std::exception_ptr error, bool exceeded) {
+    ++calls;
+    saw_error = static_cast<bool>(error);
+    EXPECT_FALSE(exceeded);
+  });
+  EXPECT_EQ(calls, 1);
+  EXPECT_TRUE(saw_error);
+}

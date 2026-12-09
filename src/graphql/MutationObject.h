@@ -10,8 +10,6 @@
 
 #include "TagimgSchema.h"
 
-#include <vector>
-
 namespace graphql::tagimg::object {
 namespace methods::MutationHas {
 
@@ -54,13 +52,13 @@ concept applyRescanArtwork = requires (TImpl impl, response::IdType artworkIdArg
 template <class TImpl>
 concept applyDeleteArtworksWithParams = requires (TImpl impl, service::FieldParams params, std::vector<response::IdType> idsArg)
 {
-	{ service::AwaitableObject<std::shared_ptr<DeleteArtworkResult>> { impl.applyDeleteArtwork(std::move(params), std::move(idsArg)) } };
+	{ service::AwaitableObject<std::shared_ptr<DeleteArtworkResult>> { impl.applyDeleteArtworks(std::move(params), std::move(idsArg)) } };
 };
 
 template <class TImpl>
 concept applyDeleteArtworks = requires (TImpl impl, std::vector<response::IdType> idsArg)
 {
-	{ service::AwaitableObject<std::shared_ptr<DeleteArtworkResult>> { impl.applyDeleteArtwork(std::move(idsArg)) } };
+	{ service::AwaitableObject<std::shared_ptr<DeleteArtworkResult>> { impl.applyDeleteArtworks(std::move(idsArg)) } };
 };
 
 template <class TImpl>
@@ -124,6 +122,30 @@ concept applyUpdateImages = requires (TImpl impl, UpdateImagesInput inputArg)
 };
 
 template <class TImpl>
+concept applyCreateUploadTaskWithParams = requires (TImpl impl, service::FieldParams params, CreateUploadTaskInput inputArg)
+{
+	{ service::AwaitableObject<std::shared_ptr<UploadTask>> { impl.applyCreateUploadTask(std::move(params), std::move(inputArg)) } };
+};
+
+template <class TImpl>
+concept applyCreateUploadTask = requires (TImpl impl, CreateUploadTaskInput inputArg)
+{
+	{ service::AwaitableObject<std::shared_ptr<UploadTask>> { impl.applyCreateUploadTask(std::move(inputArg)) } };
+};
+
+template <class TImpl>
+concept applySubmitUploadTaskWithParams = requires (TImpl impl, service::FieldParams params, response::IdType taskIdArg)
+{
+	{ service::AwaitableObject<std::shared_ptr<UploadTask>> { impl.applySubmitUploadTask(std::move(params), std::move(taskIdArg)) } };
+};
+
+template <class TImpl>
+concept applySubmitUploadTask = requires (TImpl impl, response::IdType taskIdArg)
+{
+	{ service::AwaitableObject<std::shared_ptr<UploadTask>> { impl.applySubmitUploadTask(std::move(taskIdArg)) } };
+};
+
+template <class TImpl>
 concept beginSelectionSet = requires (TImpl impl, const service::SelectionSetParams params)
 {
 	{ impl.beginSelectionSet(params) };
@@ -144,12 +166,14 @@ private:
 	[[nodiscard("unnecessary call")]] service::AwaitableResolver resolveAddArtwork(service::ResolverParams&& params) const;
 	[[nodiscard("unnecessary call")]] service::AwaitableResolver resolveAddArtworkFromImages(service::ResolverParams&& params) const;
 	[[nodiscard("unnecessary call")]] service::AwaitableResolver resolveRescanArtwork(service::ResolverParams&& params) const;
-	[[nodiscard("unnecessary call")]] service::AwaitableResolver resolveDeleteArtwork(service::ResolverParams&& params) const;
+	[[nodiscard("unnecessary call")]] service::AwaitableResolver resolveDeleteArtworks(service::ResolverParams&& params) const;
 	[[nodiscard("unnecessary call")]] service::AwaitableResolver resolveDeleteImages(service::ResolverParams&& params) const;
 	[[nodiscard("unnecessary call")]] service::AwaitableResolver resolveUpdateArtwork(service::ResolverParams&& params) const;
 	[[nodiscard("unnecessary call")]] service::AwaitableResolver resolveCreateTag(service::ResolverParams&& params) const;
 	[[nodiscard("unnecessary call")]] service::AwaitableResolver resolveUpdateTag(service::ResolverParams&& params) const;
 	[[nodiscard("unnecessary call")]] service::AwaitableResolver resolveUpdateImages(service::ResolverParams&& params) const;
+	[[nodiscard("unnecessary call")]] service::AwaitableResolver resolveCreateUploadTask(service::ResolverParams&& params) const;
+	[[nodiscard("unnecessary call")]] service::AwaitableResolver resolveSubmitUploadTask(service::ResolverParams&& params) const;
 
 	[[nodiscard("unnecessary call")]] service::AwaitableResolver resolve_typename(service::ResolverParams&& params) const;
 
@@ -163,12 +187,14 @@ private:
 		[[nodiscard("unnecessary call")]] virtual service::AwaitableScalar<response::IdType> applyAddArtwork(service::FieldParams&& params, AddArtworkInput&& inputArg) const = 0;
 		[[nodiscard("unnecessary call")]] virtual service::AwaitableScalar<response::IdType> applyAddArtworkFromImages(service::FieldParams&& params, AddArtworkFromImagesInput&& inputArg) const = 0;
 		[[nodiscard("unnecessary call")]] virtual service::AwaitableScalar<response::IdType> applyRescanArtwork(service::FieldParams&& params, response::IdType&& artworkIdArg) const = 0;
-		[[nodiscard("unnecessary call")]] virtual service::AwaitableObject<std::shared_ptr<DeleteArtworkResult>> applyDeleteArtwork(service::FieldParams&& params, std::vector<response::IdType>&& idsArg) const = 0;
+		[[nodiscard("unnecessary call")]] virtual service::AwaitableObject<std::shared_ptr<DeleteArtworkResult>> applyDeleteArtworks(service::FieldParams&& params, std::vector<response::IdType>&& idsArg) const = 0;
 		[[nodiscard("unnecessary call")]] virtual service::AwaitableObject<std::shared_ptr<DeleteImageResult>> applyDeleteImages(service::FieldParams&& params, std::vector<response::IdType>&& idsArg) const = 0;
 		[[nodiscard("unnecessary call")]] virtual service::AwaitableScalar<response::IdType> applyUpdateArtwork(service::FieldParams&& params, response::IdType&& idArg, UpdateArtworkInput&& inputArg) const = 0;
 		[[nodiscard("unnecessary call")]] virtual service::AwaitableObject<std::shared_ptr<Tag>> applyCreateTag(service::FieldParams&& params, CreateTagInput&& inputArg) const = 0;
 		[[nodiscard("unnecessary call")]] virtual service::AwaitableObject<std::shared_ptr<Tag>> applyUpdateTag(service::FieldParams&& params, response::IdType&& idArg, UpdateTagInput&& inputArg) const = 0;
 		[[nodiscard("unnecessary call")]] virtual service::AwaitableScalar<int> applyUpdateImages(service::FieldParams&& params, UpdateImagesInput&& inputArg) const = 0;
+		[[nodiscard("unnecessary call")]] virtual service::AwaitableObject<std::shared_ptr<UploadTask>> applyCreateUploadTask(service::FieldParams&& params, CreateUploadTaskInput&& inputArg) const = 0;
+		[[nodiscard("unnecessary call")]] virtual service::AwaitableObject<std::shared_ptr<UploadTask>> applySubmitUploadTask(service::FieldParams&& params, response::IdType&& taskIdArg) const = 0;
 	};
 
 	template <class T>
@@ -219,16 +245,16 @@ private:
 			}
 		}
 
-		[[nodiscard("unnecessary call")]] service::AwaitableObject<std::shared_ptr<DeleteArtworkResult>> applyDeleteArtwork(service::FieldParams&& params, std::vector<response::IdType>&& idsArg) const override
+		[[nodiscard("unnecessary call")]] service::AwaitableObject<std::shared_ptr<DeleteArtworkResult>> applyDeleteArtworks(service::FieldParams&& params, std::vector<response::IdType>&& idsArg) const override
 		{
 			if constexpr (methods::MutationHas::applyDeleteArtworksWithParams<T>)
 			{
-				return { _pimpl->applyDeleteArtwork(std::move(params), std::move(idsArg)) };
+				return { _pimpl->applyDeleteArtworks(std::move(params), std::move(idsArg)) };
 			}
 			else
 			{
-				static_assert(methods::MutationHas::applyDeleteArtworks<T>, R"msg(Mutation::applyDeleteArtwork is not implemented)msg");
-				return { _pimpl->applyDeleteArtwork(std::move(idsArg)) };
+				static_assert(methods::MutationHas::applyDeleteArtworks<T>, R"msg(Mutation::applyDeleteArtworks is not implemented)msg");
+				return { _pimpl->applyDeleteArtworks(std::move(idsArg)) };
 			}
 		}
 
@@ -294,6 +320,32 @@ private:
 			{
 				static_assert(methods::MutationHas::applyUpdateImages<T>, R"msg(Mutation::applyUpdateImages is not implemented)msg");
 				return { _pimpl->applyUpdateImages(std::move(inputArg)) };
+			}
+		}
+
+		[[nodiscard("unnecessary call")]] service::AwaitableObject<std::shared_ptr<UploadTask>> applyCreateUploadTask(service::FieldParams&& params, CreateUploadTaskInput&& inputArg) const override
+		{
+			if constexpr (methods::MutationHas::applyCreateUploadTaskWithParams<T>)
+			{
+				return { _pimpl->applyCreateUploadTask(std::move(params), std::move(inputArg)) };
+			}
+			else
+			{
+				static_assert(methods::MutationHas::applyCreateUploadTask<T>, R"msg(Mutation::applyCreateUploadTask is not implemented)msg");
+				return { _pimpl->applyCreateUploadTask(std::move(inputArg)) };
+			}
+		}
+
+		[[nodiscard("unnecessary call")]] service::AwaitableObject<std::shared_ptr<UploadTask>> applySubmitUploadTask(service::FieldParams&& params, response::IdType&& taskIdArg) const override
+		{
+			if constexpr (methods::MutationHas::applySubmitUploadTaskWithParams<T>)
+			{
+				return { _pimpl->applySubmitUploadTask(std::move(params), std::move(taskIdArg)) };
+			}
+			else
+			{
+				static_assert(methods::MutationHas::applySubmitUploadTask<T>, R"msg(Mutation::applySubmitUploadTask is not implemented)msg");
+				return { _pimpl->applySubmitUploadTask(std::move(taskIdArg)) };
 			}
 		}
 

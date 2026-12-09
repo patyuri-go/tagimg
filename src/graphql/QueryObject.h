@@ -110,6 +110,18 @@ concept getOrphanImages = requires (TImpl impl, std::optional<int> limitArg, std
 };
 
 template <class TImpl>
+concept getUploadTaskWithParams = requires (TImpl impl, service::FieldParams params, response::IdType taskIdArg)
+{
+	{ service::AwaitableObject<std::shared_ptr<UploadTask>> { impl.getUploadTask(std::move(params), std::move(taskIdArg)) } };
+};
+
+template <class TImpl>
+concept getUploadTask = requires (TImpl impl, response::IdType taskIdArg)
+{
+	{ service::AwaitableObject<std::shared_ptr<UploadTask>> { impl.getUploadTask(std::move(taskIdArg)) } };
+};
+
+template <class TImpl>
 concept beginSelectionSet = requires (TImpl impl, const service::SelectionSetParams params)
 {
 	{ impl.beginSelectionSet(params) };
@@ -135,6 +147,7 @@ private:
 	[[nodiscard("unnecessary call")]] service::AwaitableResolver resolveTagChildren(service::ResolverParams&& params) const;
 	[[nodiscard("unnecessary call")]] service::AwaitableResolver resolveTagTreeSearch(service::ResolverParams&& params) const;
 	[[nodiscard("unnecessary call")]] service::AwaitableResolver resolveOrphanImages(service::ResolverParams&& params) const;
+	[[nodiscard("unnecessary call")]] service::AwaitableResolver resolveUploadTask(service::ResolverParams&& params) const;
 
 	[[nodiscard("unnecessary call")]] service::AwaitableResolver resolve_typename(service::ResolverParams&& params) const;
 	[[nodiscard("unnecessary call")]] service::AwaitableResolver resolve_schema(service::ResolverParams&& params) const;
@@ -157,6 +170,7 @@ private:
 		[[nodiscard("unnecessary call")]] virtual service::AwaitableObject<std::vector<std::shared_ptr<TagTreeNode>>> getTagChildren(service::FieldParams&& params, std::optional<response::IdType>&& parentIdArg) const = 0;
 		[[nodiscard("unnecessary call")]] virtual service::AwaitableObject<std::vector<std::shared_ptr<TagTreeMatch>>> getTagTreeSearch(service::FieldParams&& params, std::string&& queryArg) const = 0;
 		[[nodiscard("unnecessary call")]] virtual service::AwaitableObject<std::shared_ptr<OrphanImageConnection>> getOrphanImages(service::FieldParams&& params, std::optional<int>&& limitArg, std::optional<int>&& offsetArg, std::optional<bool>&& includeTotalArg) const = 0;
+		[[nodiscard("unnecessary call")]] virtual service::AwaitableObject<std::shared_ptr<UploadTask>> getUploadTask(service::FieldParams&& params, response::IdType&& taskIdArg) const = 0;
 	};
 
 	template <class T>
@@ -269,6 +283,19 @@ private:
 			{
 				static_assert(methods::QueryHas::getOrphanImages<T>, R"msg(Query::getOrphanImages is not implemented)msg");
 				return { _pimpl->getOrphanImages(std::move(limitArg), std::move(offsetArg), std::move(includeTotalArg)) };
+			}
+		}
+
+		[[nodiscard("unnecessary call")]] service::AwaitableObject<std::shared_ptr<UploadTask>> getUploadTask(service::FieldParams&& params, response::IdType&& taskIdArg) const override
+		{
+			if constexpr (methods::QueryHas::getUploadTaskWithParams<T>)
+			{
+				return { _pimpl->getUploadTask(std::move(params), std::move(taskIdArg)) };
+			}
+			else
+			{
+				static_assert(methods::QueryHas::getUploadTask<T>, R"msg(Query::getUploadTask is not implemented)msg");
+				return { _pimpl->getUploadTask(std::move(taskIdArg)) };
 			}
 		}
 

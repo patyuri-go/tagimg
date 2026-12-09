@@ -138,6 +138,44 @@ enum class [[nodiscard("unnecessary conversion")]] ImageOrderField
 	};
 }
 
+enum class [[nodiscard("unnecessary conversion")]] UploadTaskState
+{
+	CREATED,
+	WRITING,
+	READY,
+	SUBMITTING,
+	SUCCEEDED,
+	FAILED
+};
+
+[[nodiscard("unnecessary call")]] constexpr auto getUploadTaskStateNames() noexcept
+{
+	using namespace std::literals;
+
+	return std::array<std::string_view, 6> {
+		R"gql(CREATED)gql"sv,
+		R"gql(WRITING)gql"sv,
+		R"gql(READY)gql"sv,
+		R"gql(SUBMITTING)gql"sv,
+		R"gql(SUCCEEDED)gql"sv,
+		R"gql(FAILED)gql"sv
+	};
+}
+
+[[nodiscard("unnecessary call")]] constexpr auto getUploadTaskStateValues() noexcept
+{
+	using namespace std::literals;
+
+	return std::array<std::pair<std::string_view, UploadTaskState>, 6> {
+		std::make_pair(R"gql(READY)gql"sv, UploadTaskState::READY),
+		std::make_pair(R"gql(FAILED)gql"sv, UploadTaskState::FAILED),
+		std::make_pair(R"gql(CREATED)gql"sv, UploadTaskState::CREATED),
+		std::make_pair(R"gql(WRITING)gql"sv, UploadTaskState::WRITING),
+		std::make_pair(R"gql(SUCCEEDED)gql"sv, UploadTaskState::SUCCEEDED),
+		std::make_pair(R"gql(SUBMITTING)gql"sv, UploadTaskState::SUBMITTING)
+	};
+}
+
 struct [[nodiscard("unnecessary construction")]] ArtworkFilter
 {
 	explicit ArtworkFilter() noexcept;
@@ -349,6 +387,101 @@ struct [[nodiscard("unnecessary construction")]] UpdateTagInput
 	std::optional<bool> clearParent;
 };
 
+struct [[nodiscard("unnecessary construction")]] UploadDimensionsInput
+{
+	explicit UploadDimensionsInput() noexcept;
+	explicit UploadDimensionsInput(
+		int widthArg,
+		int heightArg) noexcept;
+	UploadDimensionsInput(const UploadDimensionsInput& other);
+	UploadDimensionsInput(UploadDimensionsInput&& other) noexcept;
+	~UploadDimensionsInput();
+
+	UploadDimensionsInput& operator=(const UploadDimensionsInput& other);
+	UploadDimensionsInput& operator=(UploadDimensionsInput&& other) noexcept;
+
+	int width;
+	int height;
+};
+
+struct [[nodiscard("unnecessary construction")]] UploadTagInput
+{
+	explicit UploadTagInput() noexcept;
+	explicit UploadTagInput(
+		std::optional<response::IdType> idArg,
+		std::optional<std::string> nameArg,
+		std::optional<std::string> categoryArg) noexcept;
+	UploadTagInput(const UploadTagInput& other);
+	UploadTagInput(UploadTagInput&& other) noexcept;
+	~UploadTagInput();
+
+	UploadTagInput& operator=(const UploadTagInput& other);
+	UploadTagInput& operator=(UploadTagInput&& other) noexcept;
+
+	std::optional<response::IdType> id;
+	std::optional<std::string> name;
+	std::optional<std::string> category;
+};
+
+struct [[nodiscard("unnecessary construction")]] UploadArtworkInput
+{
+	explicit UploadArtworkInput() noexcept;
+	explicit UploadArtworkInput(
+		std::optional<std::string> titleArg,
+		std::optional<std::string> descriptionArg,
+		std::optional<std::string> publishedAtArg) noexcept;
+	UploadArtworkInput(const UploadArtworkInput& other);
+	UploadArtworkInput(UploadArtworkInput&& other) noexcept;
+	~UploadArtworkInput();
+
+	UploadArtworkInput& operator=(const UploadArtworkInput& other);
+	UploadArtworkInput& operator=(UploadArtworkInput&& other) noexcept;
+
+	std::optional<std::string> title;
+	std::optional<std::string> description;
+	std::optional<std::string> publishedAt;
+};
+
+struct [[nodiscard("unnecessary construction")]] UploadImageInput
+{
+	explicit UploadImageInput() noexcept;
+	explicit UploadImageInput(
+		std::optional<std::vector<UploadTagInput>> tagsArg,
+		std::unique_ptr<UploadDimensionsInput> dimensionsArg,
+		std::optional<int> frameCountArg,
+		std::optional<std::string> mimeTypeArg,
+		std::optional<std::string> takenAtArg) noexcept;
+	UploadImageInput(const UploadImageInput& other);
+	UploadImageInput(UploadImageInput&& other) noexcept;
+	~UploadImageInput();
+
+	UploadImageInput& operator=(const UploadImageInput& other);
+	UploadImageInput& operator=(UploadImageInput&& other) noexcept;
+
+	std::optional<std::vector<UploadTagInput>> tags;
+	std::unique_ptr<UploadDimensionsInput> dimensions;
+	std::optional<int> frameCount;
+	std::optional<std::string> mimeType;
+	std::optional<std::string> takenAt;
+};
+
+struct [[nodiscard("unnecessary construction")]] CreateUploadTaskInput
+{
+	explicit CreateUploadTaskInput() noexcept;
+	explicit CreateUploadTaskInput(
+		UploadArtworkInput artworkArg,
+		std::vector<UploadImageInput> imagesArg) noexcept;
+	CreateUploadTaskInput(const CreateUploadTaskInput& other);
+	CreateUploadTaskInput(CreateUploadTaskInput&& other) noexcept;
+	~CreateUploadTaskInput();
+
+	CreateUploadTaskInput& operator=(const CreateUploadTaskInput& other);
+	CreateUploadTaskInput& operator=(CreateUploadTaskInput&& other) noexcept;
+
+	UploadArtworkInput artwork;
+	std::vector<UploadImageInput> images;
+};
+
 namespace object {
 
 class Query;
@@ -367,6 +500,10 @@ class TagTreeMatch;
 class TagMatch;
 class TagPath;
 class Artist;
+class UploadImageSlot;
+class UploadResult;
+class UploadTaskError;
+class UploadTask;
 class Mutation;
 
 } // namespace object
@@ -407,6 +544,10 @@ void AddTagTreeMatchDetails(const std::shared_ptr<schema::ObjectType>& typeTagTr
 void AddTagMatchDetails(const std::shared_ptr<schema::ObjectType>& typeTagMatch, const std::shared_ptr<schema::Schema>& schema);
 void AddTagPathDetails(const std::shared_ptr<schema::ObjectType>& typeTagPath, const std::shared_ptr<schema::Schema>& schema);
 void AddArtistDetails(const std::shared_ptr<schema::ObjectType>& typeArtist, const std::shared_ptr<schema::Schema>& schema);
+void AddUploadImageSlotDetails(const std::shared_ptr<schema::ObjectType>& typeUploadImageSlot, const std::shared_ptr<schema::Schema>& schema);
+void AddUploadResultDetails(const std::shared_ptr<schema::ObjectType>& typeUploadResult, const std::shared_ptr<schema::Schema>& schema);
+void AddUploadTaskErrorDetails(const std::shared_ptr<schema::ObjectType>& typeUploadTaskError, const std::shared_ptr<schema::Schema>& schema);
+void AddUploadTaskDetails(const std::shared_ptr<schema::ObjectType>& typeUploadTask, const std::shared_ptr<schema::Schema>& schema);
 void AddMutationDetails(const std::shared_ptr<schema::ObjectType>& typeMutation, const std::shared_ptr<schema::Schema>& schema);
 
 std::shared_ptr<schema::Schema> GetSchema();

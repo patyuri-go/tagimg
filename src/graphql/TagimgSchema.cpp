@@ -276,6 +276,69 @@ void Result<tagimg::ImageOrderField>::validateScalar(const response::Value& valu
 	}
 }
 
+static const auto s_namesUploadTaskState = tagimg::getUploadTaskStateNames();
+static const auto s_valuesUploadTaskState = tagimg::getUploadTaskStateValues();
+
+template <>
+tagimg::UploadTaskState Argument<tagimg::UploadTaskState>::convert(const response::Value& value)
+{
+	if (!value.maybe_enum())
+	{
+		throw service::schema_exception { { R"ex(not a valid UploadTaskState value)ex" } };
+	}
+
+	const auto result = internal::sorted_map_lookup<internal::shorter_or_less>(
+		s_valuesUploadTaskState,
+		std::string_view { value.get<std::string>() });
+
+	if (!result)
+	{
+		throw service::schema_exception { { R"ex(not a valid UploadTaskState value)ex" } };
+	}
+
+	return *result;
+}
+
+template <>
+service::AwaitableResolver Result<tagimg::UploadTaskState>::convert(service::AwaitableScalar<tagimg::UploadTaskState> result, ResolverParams&& params)
+{
+	return ModifiedResult<tagimg::UploadTaskState>::resolve(std::move(result), std::move(params),
+		[](tagimg::UploadTaskState value, const ResolverParams&)
+		{
+			const auto idx = static_cast<size_t>(value);
+
+			if (idx >= s_namesUploadTaskState.size())
+			{
+				throw service::schema_exception { { R"ex(Enum value out of range for UploadTaskState)ex" } };
+			}
+
+			response::Value resolvedResult(response::Type::EnumValue);
+
+			resolvedResult.set<std::string>(std::string { s_namesUploadTaskState[idx] });
+
+			return resolvedResult;
+		});
+}
+
+template <>
+void Result<tagimg::UploadTaskState>::validateScalar(const response::Value& value)
+{
+	if (!value.maybe_enum())
+	{
+		throw service::schema_exception { { R"ex(not a valid UploadTaskState value)ex" } };
+	}
+
+	const auto [itr, itrEnd] = internal::sorted_map_equal_range<internal::shorter_or_less>(
+		s_valuesUploadTaskState.begin(),
+		s_valuesUploadTaskState.end(),
+		std::string_view { value.get<std::string>() });
+
+	if (itr == itrEnd)
+	{
+		throw service::schema_exception { { R"ex(not a valid UploadTaskState value)ex" } };
+	}
+}
+
 template <>
 tagimg::ArtworkFilter Argument<tagimg::ArtworkFilter>::convert(const response::Value& value)
 {
@@ -565,6 +628,96 @@ tagimg::UpdateTagInput Argument<tagimg::UpdateTagInput>::convert(const response:
 		std::move(valueAliases),
 		std::move(valueParentId),
 		std::move(valueClearParent)
+	};
+}
+
+template <>
+tagimg::UploadDimensionsInput Argument<tagimg::UploadDimensionsInput>::convert(const response::Value& value)
+{
+	auto valueWidth = service::ModifiedArgument<int>::require("width", value);
+	auto valueHeight = service::ModifiedArgument<int>::require("height", value);
+
+	return tagimg::UploadDimensionsInput {
+		valueWidth,
+		valueHeight
+	};
+}
+
+template <>
+tagimg::UploadTagInput Argument<tagimg::UploadTagInput>::convert(const response::Value& value)
+{
+	auto valueId = service::ModifiedArgument<response::IdType>::require<service::TypeModifier::Nullable>("id", value);
+	auto valueName = service::ModifiedArgument<std::string>::require<service::TypeModifier::Nullable>("name", value);
+	auto valueCategory = service::ModifiedArgument<std::string>::require<service::TypeModifier::Nullable>("category", value);
+
+	return tagimg::UploadTagInput {
+		std::move(valueId),
+		std::move(valueName),
+		std::move(valueCategory)
+	};
+}
+
+template <>
+tagimg::UploadArtworkInput Argument<tagimg::UploadArtworkInput>::convert(const response::Value& value)
+{
+	auto valueTitle = service::ModifiedArgument<std::string>::require<service::TypeModifier::Nullable>("title", value);
+	auto valueDescription = service::ModifiedArgument<std::string>::require<service::TypeModifier::Nullable>("description", value);
+	auto valuePublishedAt = service::ModifiedArgument<std::string>::require<service::TypeModifier::Nullable>("publishedAt", value);
+
+	return tagimg::UploadArtworkInput {
+		std::move(valueTitle),
+		std::move(valueDescription),
+		std::move(valuePublishedAt)
+	};
+}
+
+template <>
+tagimg::UploadImageInput Argument<tagimg::UploadImageInput>::convert(const response::Value& value)
+{
+	const auto defaultValue = []()
+	{
+		response::Value values(response::Type::Map);
+		response::Value entry;
+
+		entry = []()
+		{
+			response::Value elements(response::Type::List);
+			response::Value entry;
+
+			return elements;
+		}();
+		values.emplace_back("tags", std::move(entry));
+
+		return values;
+	}();
+
+	auto pairTags = service::ModifiedArgument<tagimg::UploadTagInput>::find<service::TypeModifier::Nullable, service::TypeModifier::List>("tags", value);
+	auto valueTags = (pairTags.second
+		? std::move(pairTags.first)
+		: service::ModifiedArgument<tagimg::UploadTagInput>::require<service::TypeModifier::Nullable, service::TypeModifier::List>("tags", defaultValue));
+	auto valueDimensions = service::ModifiedArgument<tagimg::UploadDimensionsInput>::require<service::TypeModifier::Nullable>("dimensions", value);
+	auto valueFrameCount = service::ModifiedArgument<int>::require<service::TypeModifier::Nullable>("frameCount", value);
+	auto valueMimeType = service::ModifiedArgument<std::string>::require<service::TypeModifier::Nullable>("mimeType", value);
+	auto valueTakenAt = service::ModifiedArgument<std::string>::require<service::TypeModifier::Nullable>("takenAt", value);
+
+	return tagimg::UploadImageInput {
+		std::move(valueTags),
+		std::move(valueDimensions),
+		std::move(valueFrameCount),
+		std::move(valueMimeType),
+		std::move(valueTakenAt)
+	};
+}
+
+template <>
+tagimg::CreateUploadTaskInput Argument<tagimg::CreateUploadTaskInput>::convert(const response::Value& value)
+{
+	auto valueArtwork = service::ModifiedArgument<tagimg::UploadArtworkInput>::require("artwork", value);
+	auto valueImages = service::ModifiedArgument<tagimg::UploadImageInput>::require<service::TypeModifier::List>("images", value);
+
+	return tagimg::CreateUploadTaskInput {
+		std::move(valueArtwork),
+		std::move(valueImages)
 	};
 }
 
@@ -1187,6 +1340,281 @@ UpdateTagInput& UpdateTagInput::operator=(UpdateTagInput&& other) noexcept
 	return *this;
 }
 
+UploadDimensionsInput::UploadDimensionsInput() noexcept
+	: width {}
+	, height {}
+{
+	// Explicit definition to prevent ODR violations when LTO is enabled.
+}
+
+UploadDimensionsInput::UploadDimensionsInput(
+		int widthArg,
+		int heightArg) noexcept
+	: width { std::move(widthArg) }
+	, height { std::move(heightArg) }
+{
+}
+
+UploadDimensionsInput::UploadDimensionsInput(const UploadDimensionsInput& other)
+	: width { service::ModifiedArgument<int>::duplicate(other.width) }
+	, height { service::ModifiedArgument<int>::duplicate(other.height) }
+{
+}
+
+UploadDimensionsInput::UploadDimensionsInput(UploadDimensionsInput&& other) noexcept
+	: width { std::move(other.width) }
+	, height { std::move(other.height) }
+{
+}
+
+UploadDimensionsInput::~UploadDimensionsInput()
+{
+	// Explicit definition to prevent ODR violations when LTO is enabled.
+}
+
+UploadDimensionsInput& UploadDimensionsInput::operator=(const UploadDimensionsInput& other)
+{
+	UploadDimensionsInput value { other };
+
+	std::swap(*this, value);
+
+	return *this;
+}
+
+UploadDimensionsInput& UploadDimensionsInput::operator=(UploadDimensionsInput&& other) noexcept
+{
+	width = std::move(other.width);
+	height = std::move(other.height);
+
+	return *this;
+}
+
+UploadTagInput::UploadTagInput() noexcept
+	: id {}
+	, name {}
+	, category {}
+{
+	// Explicit definition to prevent ODR violations when LTO is enabled.
+}
+
+UploadTagInput::UploadTagInput(
+		std::optional<response::IdType> idArg,
+		std::optional<std::string> nameArg,
+		std::optional<std::string> categoryArg) noexcept
+	: id { std::move(idArg) }
+	, name { std::move(nameArg) }
+	, category { std::move(categoryArg) }
+{
+}
+
+UploadTagInput::UploadTagInput(const UploadTagInput& other)
+	: id { service::ModifiedArgument<response::IdType>::duplicate<service::TypeModifier::Nullable>(other.id) }
+	, name { service::ModifiedArgument<std::string>::duplicate<service::TypeModifier::Nullable>(other.name) }
+	, category { service::ModifiedArgument<std::string>::duplicate<service::TypeModifier::Nullable>(other.category) }
+{
+}
+
+UploadTagInput::UploadTagInput(UploadTagInput&& other) noexcept
+	: id { std::move(other.id) }
+	, name { std::move(other.name) }
+	, category { std::move(other.category) }
+{
+}
+
+UploadTagInput::~UploadTagInput()
+{
+	// Explicit definition to prevent ODR violations when LTO is enabled.
+}
+
+UploadTagInput& UploadTagInput::operator=(const UploadTagInput& other)
+{
+	UploadTagInput value { other };
+
+	std::swap(*this, value);
+
+	return *this;
+}
+
+UploadTagInput& UploadTagInput::operator=(UploadTagInput&& other) noexcept
+{
+	id = std::move(other.id);
+	name = std::move(other.name);
+	category = std::move(other.category);
+
+	return *this;
+}
+
+UploadArtworkInput::UploadArtworkInput() noexcept
+	: title {}
+	, description {}
+	, publishedAt {}
+{
+	// Explicit definition to prevent ODR violations when LTO is enabled.
+}
+
+UploadArtworkInput::UploadArtworkInput(
+		std::optional<std::string> titleArg,
+		std::optional<std::string> descriptionArg,
+		std::optional<std::string> publishedAtArg) noexcept
+	: title { std::move(titleArg) }
+	, description { std::move(descriptionArg) }
+	, publishedAt { std::move(publishedAtArg) }
+{
+}
+
+UploadArtworkInput::UploadArtworkInput(const UploadArtworkInput& other)
+	: title { service::ModifiedArgument<std::string>::duplicate<service::TypeModifier::Nullable>(other.title) }
+	, description { service::ModifiedArgument<std::string>::duplicate<service::TypeModifier::Nullable>(other.description) }
+	, publishedAt { service::ModifiedArgument<std::string>::duplicate<service::TypeModifier::Nullable>(other.publishedAt) }
+{
+}
+
+UploadArtworkInput::UploadArtworkInput(UploadArtworkInput&& other) noexcept
+	: title { std::move(other.title) }
+	, description { std::move(other.description) }
+	, publishedAt { std::move(other.publishedAt) }
+{
+}
+
+UploadArtworkInput::~UploadArtworkInput()
+{
+	// Explicit definition to prevent ODR violations when LTO is enabled.
+}
+
+UploadArtworkInput& UploadArtworkInput::operator=(const UploadArtworkInput& other)
+{
+	UploadArtworkInput value { other };
+
+	std::swap(*this, value);
+
+	return *this;
+}
+
+UploadArtworkInput& UploadArtworkInput::operator=(UploadArtworkInput&& other) noexcept
+{
+	title = std::move(other.title);
+	description = std::move(other.description);
+	publishedAt = std::move(other.publishedAt);
+
+	return *this;
+}
+
+UploadImageInput::UploadImageInput() noexcept
+	: tags {}
+	, dimensions {}
+	, frameCount {}
+	, mimeType {}
+	, takenAt {}
+{
+	// Explicit definition to prevent ODR violations when LTO is enabled.
+}
+
+UploadImageInput::UploadImageInput(
+		std::optional<std::vector<UploadTagInput>> tagsArg,
+		std::unique_ptr<UploadDimensionsInput> dimensionsArg,
+		std::optional<int> frameCountArg,
+		std::optional<std::string> mimeTypeArg,
+		std::optional<std::string> takenAtArg) noexcept
+	: tags { std::move(tagsArg) }
+	, dimensions { std::move(dimensionsArg) }
+	, frameCount { std::move(frameCountArg) }
+	, mimeType { std::move(mimeTypeArg) }
+	, takenAt { std::move(takenAtArg) }
+{
+}
+
+UploadImageInput::UploadImageInput(const UploadImageInput& other)
+	: tags { service::ModifiedArgument<UploadTagInput>::duplicate<service::TypeModifier::Nullable, service::TypeModifier::List>(other.tags) }
+	, dimensions { service::ModifiedArgument<UploadDimensionsInput>::duplicate<service::TypeModifier::Nullable>(other.dimensions) }
+	, frameCount { service::ModifiedArgument<int>::duplicate<service::TypeModifier::Nullable>(other.frameCount) }
+	, mimeType { service::ModifiedArgument<std::string>::duplicate<service::TypeModifier::Nullable>(other.mimeType) }
+	, takenAt { service::ModifiedArgument<std::string>::duplicate<service::TypeModifier::Nullable>(other.takenAt) }
+{
+}
+
+UploadImageInput::UploadImageInput(UploadImageInput&& other) noexcept
+	: tags { std::move(other.tags) }
+	, dimensions { std::move(other.dimensions) }
+	, frameCount { std::move(other.frameCount) }
+	, mimeType { std::move(other.mimeType) }
+	, takenAt { std::move(other.takenAt) }
+{
+}
+
+UploadImageInput::~UploadImageInput()
+{
+	// Explicit definition to prevent ODR violations when LTO is enabled.
+}
+
+UploadImageInput& UploadImageInput::operator=(const UploadImageInput& other)
+{
+	UploadImageInput value { other };
+
+	std::swap(*this, value);
+
+	return *this;
+}
+
+UploadImageInput& UploadImageInput::operator=(UploadImageInput&& other) noexcept
+{
+	tags = std::move(other.tags);
+	dimensions = std::move(other.dimensions);
+	frameCount = std::move(other.frameCount);
+	mimeType = std::move(other.mimeType);
+	takenAt = std::move(other.takenAt);
+
+	return *this;
+}
+
+CreateUploadTaskInput::CreateUploadTaskInput() noexcept
+	: artwork {}
+	, images {}
+{
+	// Explicit definition to prevent ODR violations when LTO is enabled.
+}
+
+CreateUploadTaskInput::CreateUploadTaskInput(
+		UploadArtworkInput artworkArg,
+		std::vector<UploadImageInput> imagesArg) noexcept
+	: artwork { std::move(artworkArg) }
+	, images { std::move(imagesArg) }
+{
+}
+
+CreateUploadTaskInput::CreateUploadTaskInput(const CreateUploadTaskInput& other)
+	: artwork { service::ModifiedArgument<UploadArtworkInput>::duplicate(other.artwork) }
+	, images { service::ModifiedArgument<UploadImageInput>::duplicate<service::TypeModifier::List>(other.images) }
+{
+}
+
+CreateUploadTaskInput::CreateUploadTaskInput(CreateUploadTaskInput&& other) noexcept
+	: artwork { std::move(other.artwork) }
+	, images { std::move(other.images) }
+{
+}
+
+CreateUploadTaskInput::~CreateUploadTaskInput()
+{
+	// Explicit definition to prevent ODR violations when LTO is enabled.
+}
+
+CreateUploadTaskInput& CreateUploadTaskInput::operator=(const CreateUploadTaskInput& other)
+{
+	CreateUploadTaskInput value { other };
+
+	std::swap(*this, value);
+
+	return *this;
+}
+
+CreateUploadTaskInput& CreateUploadTaskInput::operator=(CreateUploadTaskInput&& other) noexcept
+{
+	artwork = std::move(other.artwork);
+	images = std::move(other.images);
+
+	return *this;
+}
+
 Operations::Operations(std::shared_ptr<object::Query> query, std::shared_ptr<object::Mutation> mutation)
 	: service::Request({
 		{ service::strQuery, query },
@@ -1207,6 +1635,8 @@ void AddTypesToSchema(const std::shared_ptr<schema::Schema>& schema)
 	schema->AddType(R"gql(SortDirection)gql"sv, typeSortDirection);
 	auto typeImageOrderField = schema::EnumType::Make(R"gql(ImageOrderField)gql"sv, R"md(图片排序字段。)md"sv);
 	schema->AddType(R"gql(ImageOrderField)gql"sv, typeImageOrderField);
+	auto typeUploadTaskState = schema::EnumType::Make(R"gql(UploadTaskState)gql"sv, R"md(上传任务状态。)md"sv);
+	schema->AddType(R"gql(UploadTaskState)gql"sv, typeUploadTaskState);
 	auto typeArtworkFilter = schema::InputObjectType::Make(R"gql(ArtworkFilter)gql"sv, R"md(作品过滤条件。)md"sv);
 	schema->AddType(R"gql(ArtworkFilter)gql"sv, typeArtworkFilter);
 	auto typeImageFilter = schema::InputObjectType::Make(R"gql(ImageFilter)gql"sv, R"md(图片过滤条件。与作品过滤条件基本相同，但没有标题。)md"sv);
@@ -1225,6 +1655,16 @@ void AddTypesToSchema(const std::shared_ptr<schema::Schema>& schema)
 	schema->AddType(R"gql(CreateTagInput)gql"sv, typeCreateTagInput);
 	auto typeUpdateTagInput = schema::InputObjectType::Make(R"gql(UpdateTagInput)gql"sv, R"md(更新标签所需的参数；至少要提供一项变更。)md"sv);
 	schema->AddType(R"gql(UpdateTagInput)gql"sv, typeUpdateTagInput);
+	auto typeUploadDimensionsInput = schema::InputObjectType::Make(R"gql(UploadDimensionsInput)gql"sv, R"md()md"sv);
+	schema->AddType(R"gql(UploadDimensionsInput)gql"sv, typeUploadDimensionsInput);
+	auto typeUploadTagInput = schema::InputObjectType::Make(R"gql(UploadTagInput)gql"sv, R"md()md"sv);
+	schema->AddType(R"gql(UploadTagInput)gql"sv, typeUploadTagInput);
+	auto typeUploadArtworkInput = schema::InputObjectType::Make(R"gql(UploadArtworkInput)gql"sv, R"md()md"sv);
+	schema->AddType(R"gql(UploadArtworkInput)gql"sv, typeUploadArtworkInput);
+	auto typeUploadImageInput = schema::InputObjectType::Make(R"gql(UploadImageInput)gql"sv, R"md()md"sv);
+	schema->AddType(R"gql(UploadImageInput)gql"sv, typeUploadImageInput);
+	auto typeCreateUploadTaskInput = schema::InputObjectType::Make(R"gql(CreateUploadTaskInput)gql"sv, R"md()md"sv);
+	schema->AddType(R"gql(CreateUploadTaskInput)gql"sv, typeCreateUploadTaskInput);
 	auto typeQuery = schema::ObjectType::Make(R"gql(Query)gql"sv, R"md(根查询类型。)md"sv);
 	schema->AddType(R"gql(Query)gql"sv, typeQuery);
 	auto typeArtworkConnection = schema::ObjectType::Make(R"gql(ArtworkConnection)gql"sv, R"md(分页结果。)md"sv);
@@ -1257,6 +1697,14 @@ void AddTypesToSchema(const std::shared_ptr<schema::Schema>& schema)
 	schema->AddType(R"gql(TagPath)gql"sv, typeTagPath);
 	auto typeArtist = schema::ObjectType::Make(R"gql(Artist)gql"sv, R"md(艺术家。)md"sv);
 	schema->AddType(R"gql(Artist)gql"sv, typeArtist);
+	auto typeUploadImageSlot = schema::ObjectType::Make(R"gql(UploadImageSlot)gql"sv, R"md(一张图片在上传任务中的槽位。)md"sv);
+	schema->AddType(R"gql(UploadImageSlot)gql"sv, typeUploadImageSlot);
+	auto typeUploadResult = schema::ObjectType::Make(R"gql(UploadResult)gql"sv, R"md(上传完成后的结果。)md"sv);
+	schema->AddType(R"gql(UploadResult)gql"sv, typeUploadResult);
+	auto typeUploadTaskError = schema::ObjectType::Make(R"gql(UploadTaskError)gql"sv, R"md(上传任务失败信息。)md"sv);
+	schema->AddType(R"gql(UploadTaskError)gql"sv, typeUploadTaskError);
+	auto typeUploadTask = schema::ObjectType::Make(R"gql(UploadTask)gql"sv, R"md(一次上传任务。)md"sv);
+	schema->AddType(R"gql(UploadTask)gql"sv, typeUploadTask);
 	auto typeMutation = schema::ObjectType::Make(R"gql(Mutation)gql"sv, R"md(根变更类型。)md"sv);
 	schema->AddType(R"gql(Mutation)gql"sv, typeMutation);
 
@@ -1279,6 +1727,14 @@ void AddTypesToSchema(const std::shared_ptr<schema::Schema>& schema)
 		{ service::s_namesImageOrderField[static_cast<size_t>(tagimg::ImageOrderField::PUBLISHED_AT)], R"md()md"sv, std::nullopt },
 		{ service::s_namesImageOrderField[static_cast<size_t>(tagimg::ImageOrderField::SCAN_AT)], R"md()md"sv, std::nullopt },
 		{ service::s_namesImageOrderField[static_cast<size_t>(tagimg::ImageOrderField::SIMILARITY)], R"md(按 sortText 或 referenceImageId 的相似度倒序；参考图模式下只返回有向量的图片。)md"sv, std::nullopt }
+	});
+	typeUploadTaskState->AddEnumValues({
+		{ service::s_namesUploadTaskState[static_cast<size_t>(tagimg::UploadTaskState::CREATED)], R"md()md"sv, std::nullopt },
+		{ service::s_namesUploadTaskState[static_cast<size_t>(tagimg::UploadTaskState::WRITING)], R"md()md"sv, std::nullopt },
+		{ service::s_namesUploadTaskState[static_cast<size_t>(tagimg::UploadTaskState::READY)], R"md()md"sv, std::nullopt },
+		{ service::s_namesUploadTaskState[static_cast<size_t>(tagimg::UploadTaskState::SUBMITTING)], R"md()md"sv, std::nullopt },
+		{ service::s_namesUploadTaskState[static_cast<size_t>(tagimg::UploadTaskState::SUCCEEDED)], R"md()md"sv, std::nullopt },
+		{ service::s_namesUploadTaskState[static_cast<size_t>(tagimg::UploadTaskState::FAILED)], R"md()md"sv, std::nullopt }
 	});
 
 	typeArtworkFilter->AddInputValues({
@@ -1351,6 +1807,31 @@ void AddTypesToSchema(const std::shared_ptr<schema::Schema>& schema)
 		schema::InputValue::Make(R"gql(parentId)gql"sv, R"md(新父标签 ID；省略或 null 表示不修改。)md"sv, schema->LookupType(R"gql(ID)gql"sv), R"gql()gql"sv),
 		schema::InputValue::Make(R"gql(clearParent)gql"sv, R"md(为 true 时移到根节点；不能与 parentId 同时提供。)md"sv, schema->LookupType(R"gql(Boolean)gql"sv), R"gql(false)gql"sv)
 	});
+	typeUploadDimensionsInput->AddInputValues({
+		schema::InputValue::Make(R"gql(width)gql"sv, R"md()md"sv, schema->WrapType(introspection::TypeKind::NON_NULL, schema->LookupType(R"gql(Int)gql"sv)), R"gql()gql"sv),
+		schema::InputValue::Make(R"gql(height)gql"sv, R"md()md"sv, schema->WrapType(introspection::TypeKind::NON_NULL, schema->LookupType(R"gql(Int)gql"sv)), R"gql()gql"sv)
+	});
+	typeUploadTagInput->AddInputValues({
+		schema::InputValue::Make(R"gql(id)gql"sv, R"md(已有标签 ID；与 name/category 二选一。)md"sv, schema->LookupType(R"gql(ID)gql"sv), R"gql()gql"sv),
+		schema::InputValue::Make(R"gql(name)gql"sv, R"md(新标签标准名；与 id 二选一。)md"sv, schema->LookupType(R"gql(String)gql"sv), R"gql()gql"sv),
+		schema::InputValue::Make(R"gql(category)gql"sv, R"md(新标签分类名，写入 wd14scan 下的分类；与 id 二选一。)md"sv, schema->LookupType(R"gql(String)gql"sv), R"gql()gql"sv)
+	});
+	typeUploadArtworkInput->AddInputValues({
+		schema::InputValue::Make(R"gql(title)gql"sv, R"md()md"sv, schema->LookupType(R"gql(String)gql"sv), R"gql()gql"sv),
+		schema::InputValue::Make(R"gql(description)gql"sv, R"md()md"sv, schema->LookupType(R"gql(String)gql"sv), R"gql()gql"sv),
+		schema::InputValue::Make(R"gql(publishedAt)gql"sv, R"md()md"sv, schema->LookupType(R"gql(String)gql"sv), R"gql()gql"sv)
+	});
+	typeUploadImageInput->AddInputValues({
+		schema::InputValue::Make(R"gql(tags)gql"sv, R"md()md"sv, schema->WrapType(introspection::TypeKind::LIST, schema->WrapType(introspection::TypeKind::NON_NULL, schema->LookupType(R"gql(UploadTagInput)gql"sv))), R"gql([])gql"sv),
+		schema::InputValue::Make(R"gql(dimensions)gql"sv, R"md()md"sv, schema->LookupType(R"gql(UploadDimensionsInput)gql"sv), R"gql()gql"sv),
+		schema::InputValue::Make(R"gql(frameCount)gql"sv, R"md()md"sv, schema->LookupType(R"gql(Int)gql"sv), R"gql()gql"sv),
+		schema::InputValue::Make(R"gql(mimeType)gql"sv, R"md()md"sv, schema->LookupType(R"gql(String)gql"sv), R"gql()gql"sv),
+		schema::InputValue::Make(R"gql(takenAt)gql"sv, R"md()md"sv, schema->LookupType(R"gql(String)gql"sv), R"gql()gql"sv)
+	});
+	typeCreateUploadTaskInput->AddInputValues({
+		schema::InputValue::Make(R"gql(artwork)gql"sv, R"md()md"sv, schema->WrapType(introspection::TypeKind::NON_NULL, schema->LookupType(R"gql(UploadArtworkInput)gql"sv)), R"gql()gql"sv),
+		schema::InputValue::Make(R"gql(images)gql"sv, R"md()md"sv, schema->WrapType(introspection::TypeKind::NON_NULL, schema->WrapType(introspection::TypeKind::LIST, schema->WrapType(introspection::TypeKind::NON_NULL, schema->LookupType(R"gql(UploadImageInput)gql"sv)))), R"gql()gql"sv)
+	});
 
 	AddQueryDetails(typeQuery, schema);
 	AddArtworkConnectionDetails(typeArtworkConnection, schema);
@@ -1368,6 +1849,10 @@ void AddTypesToSchema(const std::shared_ptr<schema::Schema>& schema)
 	AddTagMatchDetails(typeTagMatch, schema);
 	AddTagPathDetails(typeTagPath, schema);
 	AddArtistDetails(typeArtist, schema);
+	AddUploadImageSlotDetails(typeUploadImageSlot, schema);
+	AddUploadResultDetails(typeUploadResult, schema);
+	AddUploadTaskErrorDetails(typeUploadTaskError, schema);
+	AddUploadTaskDetails(typeUploadTask, schema);
 	AddMutationDetails(typeMutation, schema);
 
 	schema->AddQueryType(typeQuery);

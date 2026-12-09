@@ -11,6 +11,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "common/uuid.hpp"
+
 namespace tagimg {
 namespace {
 
@@ -236,6 +238,58 @@ Result<AppConfig, ConfigError> load_config(const std::filesystem::path &path) {
     if (source.scheme != "http" && source.scheme != "https") {
       return ConfigError::InvalidField;
     }
+  }
+
+  // storage_id 可选；为空表示上传功能不可用。
+  const auto storage_id = storage->find("storage_id");
+  if (storage_id != storage->end()) {
+    if (!storage_id->is_string()) {
+      return ConfigError::InvalidField;
+    }
+    source.storage_id = storage_id->get<std::string>();
+    if (!source.storage_id.empty() && !is_uuid(source.storage_id)) {
+      return ConfigError::InvalidField;
+    }
+  }
+
+  const auto read_storage_positive =
+      [&storage](const char *key,
+                 std::uint32_t &output) -> std::optional<ConfigError> {
+    const auto it = storage->find(key);
+    if (it == storage->end()) {
+      return std::nullopt;
+    }
+    if (!it->is_number_integer()) {
+      return ConfigError::InvalidField;
+    }
+    const auto value = it->get<long long>();
+    if (value < 1) {
+      return ConfigError::InvalidField;
+    }
+    output = static_cast<std::uint32_t>(value);
+    return std::nullopt;
+  };
+
+  if (const auto error =
+          read_storage_positive("connect_timeout_seconds",
+                                source.connect_timeout_seconds)) {
+    return *error;
+  }
+  if (const auto error = read_storage_positive("total_timeout_seconds",
+                                               source.total_timeout_seconds)) {
+    return *error;
+  }
+
+  const auto max_upload_bytes = storage->find("max_upload_bytes");
+  if (max_upload_bytes != storage->end()) {
+    if (!max_upload_bytes->is_number_integer()) {
+      return ConfigError::InvalidField;
+    }
+    const auto value = max_upload_bytes->get<long long>();
+    if (value < 1) {
+      return ConfigError::InvalidField;
+    }
+    source.max_upload_bytes = static_cast<std::size_t>(value);
   }
 
   // http 段是可选配置；写了就必须完整，避免监听地址悄悄退回默认值。

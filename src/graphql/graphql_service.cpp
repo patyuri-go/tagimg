@@ -41,6 +41,10 @@
 #include "graphql/TagTreeMatchObject.h"
 #include "graphql/TagTreeNodeObject.h"
 #include "graphql/TagimgSchema.h"
+#include "graphql/UploadImageSlotObject.h"
+#include "graphql/UploadResultObject.h"
+#include "graphql/UploadTaskErrorObject.h"
+#include "graphql/UploadTaskObject.h"
 #include "graphqlservice/GraphQLParse.h"
 #include "graphqlservice/JSONResponse.h"
 
@@ -51,6 +55,8 @@ namespace gql = graphql;
 
 using gql::response::IdType;
 using gql::response::ListType;
+
+constexpr std::size_t kMaxGraphQLBodyBytes = 1024 * 1024;
 using gql::response::MapType;
 using gql::response::Type;
 using gql::response::Value;
@@ -211,6 +217,155 @@ bool same_uuid(std::string_view left, std::string_view right) {
     }
   }
   return true;
+}
+
+bool is_space(unsigned char byte) {
+  return std::isspace(byte) != 0;
+}
+
+// 去掉首尾 ASCII 空白字符。
+std::string trim_ascii(std::string_view text) {
+  while (!text.empty() && is_space(static_cast<unsigned char>(text.front()))) {
+    text.remove_prefix(1);
+  }
+  while (!text.empty() && is_space(static_cast<unsigned char>(text.back()))) {
+    text.remove_suffix(1);
+  }
+  return std::string(text);
+}
+
+bool is_digit(char value) {
+  return value >= '0' && value <= '9';
+}
+
+// 从固定位置读取若干位十进制数字。
+int parse_digits(std::string_view text, std::size_t start, std::size_t count) {
+  int value = 0;
+  for (std::size_t index = 0; index < count; ++index) {
+    value = value * 10 + (text[start + index] - '0');
+  }
+  return value;
+}
+
+// 解析 RFC3339 时间戳；接受 Z 与 ±HH:MM 偏移，返回 UTC 秒数。
+std::optional<domain::Timestamp> parse_rfc3339(std::string_view text) {
+  if (text.size() < 20) {
+    return std::nullopt;
+  }
+  for (const std::size_t index : {0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15,
+                                  17, 18}) {
+    if (!is_digit(text[index])) {
+      return std::nullopt;
+    }
+  }
+  if (text[4] != '-' || text[7] != '-' || text[13] != ':' || text[16] != ':') {
+    return std::nullopt;
+  }
+  if (text[10] != 'T' && text[10] != 't') {
+    return std::nullopt;
+  }
+
+  const int year = parse_digits(text, 0, 4);
+  const int month = parse_digits(text, 5, 2);
+  const int day = parse_digits(text, 8, 2);
+  const int hour = parse_digits(text, 11, 2);
+  const int minute = parse_digits(text, 14, 2);
+  const int second = parse_digits(text, 17, 2);
+  if (hour > 23 || minute > 59 || second > 59) {
+    return std::nullopt;
+  }
+
+  std::chrono::seconds offset{0};
+  if (text[19] == 'Z' || text[19] == 'z') {
+    if (text.size() != 20) {
+      return std::nullopt;
+    }
+  } else if (text[19] == '+' || text[19] == '-') {
+    if (text.size() != 25 || text[22] != ':') {
+      return std::nullopt;
+    }
+    for (const std::size_t index : {20, 21, 23, 24}) {
+      if (!is_digit(text[index])) {
+        return std::nullopt;
+      }
+    }
+    const int offset_hour = parse_digits(text, 20, 2);
+    const int offset_minute = parse_digits(text, 23, 2);
+    if (offset_hour > 23 || offset_minute > 59) {
+      return std::nullopt;
+    }
+    offset = std::chrono::seconds{offset_hour * 3600 + offset_minute * 60};
+    if (text[19] == '-') {
+      offset = -offset;
+    }
+  } else {
+    return std::nullopt;
+  }
+
+  const std::chrono::year_month_day date{
+      std::chrono::year{year}, std::chrono::month{static_cast<unsigned>(month)},
+      std::chrono::day{static_cast<unsigned>(day)}};
+  if (!date.ok()) {
+    return std::nullopt;
+  }
+  const auto point = std::chrono::sys_days{date} + std::chrono::hours{hour} +
+                     std::chrono::minutes{minute} +
+                     std::chrono::seconds{second} - offset;
+  return domain::Timestamp{std::chrono::duration_cast<domain::Timestamp::duration>(
+      point.time_since_epoch())};
+}
+
+// 解析不带时区的本地时间；形状为 YYYY-MM-DDTHH:MM:SS。
+std::optional<domain::LocalDateTime>
+parse_local_datetime(std::string_view text) {
+  if (text.size() != 19) {
+    return std::nullopt;
+  }
+  for (const std::size_t index : {0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15,
+                                  17, 18}) {
+    if (!is_digit(text[index])) {
+      return std::nullopt;
+    }
+  }
+  if (text[4] != '-' || text[7] != '-' || text[13] != ':' || text[16] != ':') {
+    return std::nullopt;
+  }
+  if (text[10] != 'T' && text[10] != 't') {
+    return std::nullopt;
+  }
+
+  const int year = parse_digits(text, 0, 4);
+  const int month = parse_digits(text, 5, 2);
+  const int day = parse_digits(text, 8, 2);
+  const int hour = parse_digits(text, 11, 2);
+  const int minute = parse_digits(text, 14, 2);
+  const int second = parse_digits(text, 17, 2);
+  if (hour > 23 || minute > 59 || second > 59) {
+    return std::nullopt;
+  }
+
+  const std::chrono::year_month_day date{
+      std::chrono::year{year}, std::chrono::month{static_cast<unsigned>(month)},
+      std::chrono::day{static_cast<unsigned>(day)}};
+  if (!date.ok()) {
+    return std::nullopt;
+  }
+  const auto point = std::chrono::sys_days{date} + std::chrono::hours{hour} +
+                     std::chrono::minutes{minute} +
+                     std::chrono::seconds{second};
+  return domain::LocalDateTime{
+      std::chrono::duration_cast<domain::LocalDateTime::duration>(
+          point.time_since_epoch())};
+}
+
+// 标签标准名/分类名不允许包含控制字符。
+bool contains_control(std::string_view text) {
+  for (const unsigned char byte : text) {
+    if (byte < 0x20 || byte == 0x7f) {
+      return true;
+    }
+  }
+  return false;
 }
 
 AddRequest to_add_request(gql::tagimg::AddArtworkInput input) {
@@ -890,6 +1045,220 @@ private:
   DeleteImageResult result_;
 };
 
+// 上传任务的状态映射。
+gql::tagimg::UploadTaskState map_upload_state(upload::UploadTaskState state) {
+  switch (state) {
+  case upload::UploadTaskState::Created:
+    return gql::tagimg::UploadTaskState::CREATED;
+  case upload::UploadTaskState::Writing:
+    return gql::tagimg::UploadTaskState::WRITING;
+  case upload::UploadTaskState::Ready:
+    return gql::tagimg::UploadTaskState::READY;
+  case upload::UploadTaskState::Submitting:
+    return gql::tagimg::UploadTaskState::SUBMITTING;
+  case upload::UploadTaskState::Succeeded:
+    return gql::tagimg::UploadTaskState::SUCCEEDED;
+  case upload::UploadTaskState::Failed:
+    return gql::tagimg::UploadTaskState::FAILED;
+  }
+  return gql::tagimg::UploadTaskState::FAILED;
+}
+
+// 上传任务错误码映射。返回 SCREAMING_SNAKE_CASE 字符串。
+std::string upload_error_code(upload::UploadTaskError error) {
+  switch (error) {
+  case upload::UploadTaskError::InvalidArgument:
+    return "INVALID_ARGUMENT";
+  case upload::UploadTaskError::InvalidState:
+    return "INVALID_STATE";
+  case upload::UploadTaskError::IndexOutOfRange:
+    return "INDEX_OUT_OF_RANGE";
+  case upload::UploadTaskError::DuplicateImageIndex:
+    return "DUPLICATE_IMAGE_INDEX";
+  case upload::UploadTaskError::NotReady:
+    return "NOT_READY";
+  case upload::UploadTaskError::MissingImage:
+    return "MISSING_IMAGE";
+  case upload::UploadTaskError::QueueFull:
+    return "QUEUE_FULL";
+  case upload::UploadTaskError::ReaderFailed:
+    return "READER_FAILED";
+  case upload::UploadTaskError::StagingFailed:
+    return "STAGING_FAILED";
+  case upload::UploadTaskError::MetadataMismatch:
+    return "METADATA_MISMATCH";
+  case upload::UploadTaskError::ScanFailed:
+    return "SCAN_FAILED";
+  case upload::UploadTaskError::UploadFailed:
+    return "UPLOAD_FAILED";
+  case upload::UploadTaskError::StorageCleanupFailed:
+    return "STORAGE_CLEANUP_FAILED";
+  case upload::UploadTaskError::RepositoryFailed:
+    return "REPOSITORY_FAILED";
+  case upload::UploadTaskError::Cancelled:
+    return "CANCELLED";
+  case upload::UploadTaskError::Internal:
+    return "INTERNAL_ERROR";
+  }
+  return "INTERNAL_ERROR";
+}
+
+class UploadImageSlotModel {
+public:
+  UploadImageSlotModel(int index, std::string task_id)
+      : index_(index), task_id_(std::move(task_id)) {
+  }
+
+  gql::service::AwaitableScalar<int> getIndex() const {
+    return gql::service::AwaitableScalar<int>(index_);
+  }
+
+  gql::service::AwaitableScalar<std::string> getUploadUrl() const {
+    return gql::service::AwaitableScalar<std::string>(
+        "/api/v1/uploads/" + task_id_ + "/images/" + std::to_string(index_));
+  }
+
+private:
+  int index_;
+  std::string task_id_;
+};
+
+class UploadResultModel {
+public:
+  UploadResultModel(domain::ArtworkId artwork_id,
+                     std::vector<domain::ImageId> image_ids,
+                     std::size_t scanned_tag_count)
+      : artwork_id_(std::move(artwork_id)), image_ids_(std::move(image_ids)),
+        scanned_tag_count_(scanned_tag_count) {
+  }
+
+  gql::service::AwaitableScalar<IdType> getArtworkId() const {
+    return id_scalar(artwork_id_.value);
+  }
+
+  gql::service::AwaitableScalar<std::vector<IdType>> getImageIds() const {
+    std::vector<std::string> ids;
+    ids.reserve(image_ids_.size());
+    for (const auto &image_id : image_ids_) {
+      ids.push_back(image_id.value);
+    }
+    return gql::service::AwaitableScalar<std::vector<IdType>>(to_id_list(ids));
+  }
+
+  gql::service::AwaitableScalar<int> getScannedTagCount() const {
+    return gql::service::AwaitableScalar<int>(
+        static_cast<int>(scanned_tag_count_));
+  }
+
+private:
+  domain::ArtworkId artwork_id_;
+  std::vector<domain::ImageId> image_ids_;
+  std::size_t scanned_tag_count_;
+};
+
+class UploadTaskErrorModel {
+public:
+  UploadTaskErrorModel(std::string code, std::optional<int> image_index,
+                       std::string message)
+      : code_(std::move(code)), image_index_(image_index),
+        message_(std::move(message)) {
+  }
+
+  gql::service::AwaitableScalar<std::string> getCode() const {
+    return gql::service::AwaitableScalar<std::string>(code_);
+  }
+
+  gql::service::AwaitableScalar<std::optional<int>> getImageIndex() const {
+    return gql::service::AwaitableScalar<std::optional<int>>(image_index_);
+  }
+
+  gql::service::AwaitableScalar<std::string> getMessage() const {
+    return gql::service::AwaitableScalar<std::string>(message_);
+  }
+
+private:
+  std::string code_;
+  std::optional<int> image_index_;
+  std::string message_;
+};
+
+class UploadTaskModel {
+public:
+  UploadTaskModel(std::string id, std::shared_ptr<upload::IUploadTask> task)
+      : id_(std::move(id)), task_(std::move(task)) {
+  }
+
+  gql::service::AwaitableScalar<IdType> getId() const {
+    return id_scalar(id_);
+  }
+
+  gql::service::AwaitableScalar<gql::tagimg::UploadTaskState> getState() const {
+    return gql::service::AwaitableScalar<gql::tagimg::UploadTaskState>(
+        map_upload_state(task_->state()));
+  }
+
+  gql::service::AwaitableScalar<int> getImageCount() const {
+    return gql::service::AwaitableScalar<int>(
+        static_cast<int>(task_->image_count()));
+  }
+
+  gql::service::AwaitableObject<
+      std::vector<std::shared_ptr<gql::tagimg::object::UploadImageSlot>>>
+  getImages() const {
+    std::vector<std::shared_ptr<gql::tagimg::object::UploadImageSlot>> items;
+    const auto count = static_cast<int>(task_->image_count());
+    items.reserve(static_cast<std::size_t>(count));
+    for (int index = 0; index < count; ++index) {
+      items.push_back(std::make_shared<gql::tagimg::object::UploadImageSlot>(
+          std::make_shared<UploadImageSlotModel>(index, id_)));
+    }
+    return gql::service::AwaitableObject<
+        std::vector<std::shared_ptr<gql::tagimg::object::UploadImageSlot>>>(
+        std::move(items));
+  }
+
+  gql::service::AwaitableObject<std::shared_ptr<gql::tagimg::object::UploadResult>>
+  getResult() const {
+    const auto result = task_->result();
+    if (!result) {
+      return gql::service::AwaitableObject<
+          std::shared_ptr<gql::tagimg::object::UploadResult>>(
+          std::shared_ptr<gql::tagimg::object::UploadResult>{});
+    }
+    return gql::service::AwaitableObject<
+        std::shared_ptr<gql::tagimg::object::UploadResult>>(
+        std::make_shared<gql::tagimg::object::UploadResult>(
+            std::make_shared<UploadResultModel>(
+                result->artwork_id, result->image_ids,
+                result->scanned_tag_count)));
+  }
+
+  gql::service::AwaitableObject<
+      std::shared_ptr<gql::tagimg::object::UploadTaskError>>
+  getError() const {
+    const auto error = task_->error();
+    if (!error) {
+      return gql::service::AwaitableObject<
+          std::shared_ptr<gql::tagimg::object::UploadTaskError>>(
+          std::shared_ptr<gql::tagimg::object::UploadTaskError>{});
+    }
+    std::optional<int> image_index;
+    if (error->image_index) {
+      image_index = static_cast<int>(*error->image_index);
+    }
+    return gql::service::AwaitableObject<
+        std::shared_ptr<gql::tagimg::object::UploadTaskError>>(
+        std::make_shared<gql::tagimg::object::UploadTaskError>(
+            std::make_shared<UploadTaskErrorModel>(
+                upload_error_code(error->code), image_index,
+                error->message)));
+  }
+
+private:
+  std::string id_;
+  std::shared_ptr<upload::IUploadTask> task_;
+};
+
 [[noreturn]] void fail_repository(TagimgRepositoryError error) {
   switch (error) {
   case TagimgRepositoryError::InvalidArgument:
@@ -923,10 +1292,12 @@ public:
   Root(std::shared_ptr<ServiceRuntime> runtime,
        std::shared_ptr<const TagimgRepository> repository,
        std::shared_ptr<ClipEmbedder> clip_embedder,
-       std::vector<std::string> default_excluded_tag_ids)
+       std::vector<std::string> default_excluded_tag_ids,
+       std::shared_ptr<upload::IUploadTaskManager> upload_manager)
       : runtime_(std::move(runtime)), repository_(std::move(repository)),
         clip_embedder_(std::move(clip_embedder)),
-        default_excluded_tag_ids_(std::move(default_excluded_tag_ids)) {
+        default_excluded_tag_ids_(std::move(default_excluded_tag_ids)),
+        upload_manager_(std::move(upload_manager)) {
     if (!runtime_ || !repository_ || !clip_embedder_) {
       throw std::invalid_argument(
           "Root requires ServiceRuntime, repository and ClipEmbedder");
@@ -937,6 +1308,220 @@ public:
   getPing(gql::service::FieldParams &&params) const {
     RequestScope request(std::move(params));
     return gql::service::AwaitableScalar<std::string>(std::string("pong"));
+  }
+
+  gql::service::AwaitableObject<
+      std::shared_ptr<gql::tagimg::object::UploadTask>>
+  getUploadTask(gql::service::FieldParams &&params, IdType task_id) const {
+    RequestScope request(std::move(params));
+    const std::string text = id_text(task_id);
+    if (text.empty()) {
+      fail("INVALID_ARGUMENT", "taskId must not be empty");
+    }
+    request.check();
+    if (!upload_manager_) {
+      return gql::service::AwaitableObject<
+          std::shared_ptr<gql::tagimg::object::UploadTask>>(
+          std::shared_ptr<gql::tagimg::object::UploadTask>{});
+    }
+    const auto task = upload_manager_->find(upload::UploadTaskKey{text});
+    request.check();
+    if (!task) {
+      return gql::service::AwaitableObject<
+          std::shared_ptr<gql::tagimg::object::UploadTask>>(
+          std::shared_ptr<gql::tagimg::object::UploadTask>{});
+    }
+    return gql::service::AwaitableObject<
+        std::shared_ptr<gql::tagimg::object::UploadTask>>(
+        std::make_shared<gql::tagimg::object::UploadTask>(
+            std::make_shared<UploadTaskModel>(text, task)));
+  }
+
+  gql::service::AwaitableObject<
+      std::shared_ptr<gql::tagimg::object::UploadTask>>
+  applyCreateUploadTask(gql::tagimg::CreateUploadTaskInput input) const {
+    if (!upload_manager_) {
+      fail("SERVICE_UNAVAILABLE", "upload manager is not configured");
+    }
+
+    upload::UploadTaskCreateInput create;
+    if (input.artwork.title) {
+      const std::string title = trim_ascii(*input.artwork.title);
+      if (!title.empty()) {
+        if (utf8_length(title) > kMaxTitleLength) {
+          fail("INVALID_ARGUMENT", "title must be at most 500 characters");
+        }
+        create.artwork.title = title;
+      }
+    }
+    if (input.artwork.description) {
+      create.artwork.description = input.artwork.description;
+    }
+    if (input.artwork.publishedAt) {
+      if (const auto error =
+              validate_published_at(*input.artwork.publishedAt)) {
+        fail("INVALID_ARGUMENT", *error);
+      }
+      const auto timestamp = parse_rfc3339(*input.artwork.publishedAt);
+      if (!timestamp) {
+        fail("INVALID_ARGUMENT",
+             "publishedAt must be a valid RFC3339 timestamp");
+      }
+      create.artwork.published_at = *timestamp;
+    }
+
+    if (input.images.empty() || input.images.size() > kMaxArtworkImages) {
+      fail("INVALID_ARGUMENT",
+           "images must contain 1 to " + std::to_string(kMaxArtworkImages) +
+               " items");
+    }
+    create.image_count = input.images.size();
+    create.images.reserve(input.images.size());
+
+    for (const auto &image : input.images) {
+      domain::NewImage new_image;
+      if (image.tags) {
+        new_image.tags.reserve(image.tags->size());
+        for (const auto &tag : *image.tags) {
+          if (tag.id) {
+            const std::string tag_id = id_text(*tag.id);
+            if (!is_uuid(tag_id)) {
+              fail("INVALID_ARGUMENT", "tag id must be a valid uuid");
+            }
+            const std::string name =
+                tag.name ? trim_ascii(*tag.name) : std::string();
+            const std::string category =
+                tag.category ? trim_ascii(*tag.category) : std::string();
+            if (!name.empty() || !category.empty()) {
+              fail("INVALID_ARGUMENT",
+                   "tag with id must not have name or category");
+            }
+            new_image.tags.push_back(
+                domain::TagRef{domain::TagId{tag_id}, "", ""});
+          } else {
+            if (!tag.name || !tag.category) {
+              fail("INVALID_ARGUMENT",
+                   "tag must have either id or name and category");
+            }
+            const std::string name = trim_ascii(*tag.name);
+            const std::string category = trim_ascii(*tag.category);
+            if (name.empty() || category.empty()) {
+              fail("INVALID_ARGUMENT",
+                   "tag name and category must not be empty");
+            }
+            if (utf8_length(name) > kMaxTagNameLength ||
+                utf8_length(category) > kMaxTagNameLength) {
+              fail("INVALID_ARGUMENT",
+                   "tag name and category must be at most 255 characters");
+            }
+            if (name.find("::") != std::string::npos ||
+                category.find("::") != std::string::npos) {
+              fail("INVALID_ARGUMENT",
+                   "tag name and category must not contain ::");
+            }
+            if (contains_control(name) || contains_control(category)) {
+              fail("INVALID_ARGUMENT",
+                   "tag name and category must not contain control characters");
+            }
+            new_image.tags.push_back(
+                domain::TagRef{std::nullopt, name, category});
+          }
+        }
+      }
+
+      if (image.dimensions) {
+        if (image.dimensions->width <= 0 || image.dimensions->height <= 0) {
+          fail("INVALID_ARGUMENT",
+               "image dimensions must be positive");
+        }
+        new_image.dimensions = domain::ImageDimensions{
+            image.dimensions->width, image.dimensions->height};
+      }
+      if (image.frameCount) {
+        if (*image.frameCount <= 0) {
+          fail("INVALID_ARGUMENT", "frameCount must be positive");
+        }
+        new_image.frame_count = *image.frameCount;
+      }
+      if (image.mimeType) {
+        if (image.mimeType->empty()) {
+          fail("INVALID_ARGUMENT", "mimeType must not be empty");
+        }
+        new_image.mime_type = *image.mimeType;
+      }
+      if (image.takenAt) {
+        const auto taken_at = parse_local_datetime(*image.takenAt);
+        if (!taken_at) {
+          fail("INVALID_ARGUMENT",
+               "takenAt must be a valid local datetime");
+        }
+        new_image.taken_at = *taken_at;
+      }
+      create.images.push_back(std::move(new_image));
+    }
+
+    const auto result = upload_manager_->create(std::move(create));
+    if (!result) {
+      switch (result.error()) {
+      case upload::UploadTaskError::InvalidArgument:
+        fail("INVALID_ARGUMENT", "invalid upload task input");
+      case upload::UploadTaskError::QueueFull:
+        fail("QUEUE_FULL", "upload task queue is full");
+      case upload::UploadTaskError::Internal:
+        fail("INTERNAL_ERROR", "upload task manager internal error");
+      default:
+        fail(upload_error_code(result.error()), "failed to create upload task");
+      }
+    }
+
+    return gql::service::AwaitableObject<
+        std::shared_ptr<gql::tagimg::object::UploadTask>>(
+        std::make_shared<gql::tagimg::object::UploadTask>(
+            std::make_shared<UploadTaskModel>(result->key.value,
+                                              result->task)));
+  }
+
+  gql::service::AwaitableObject<
+      std::shared_ptr<gql::tagimg::object::UploadTask>>
+  applySubmitUploadTask(IdType task_id) const {
+    if (!upload_manager_) {
+      fail("SERVICE_UNAVAILABLE", "upload manager is not configured");
+    }
+
+    const std::string text = id_text(task_id);
+    if (text.empty()) {
+      fail("INVALID_ARGUMENT", "taskId must not be empty");
+    }
+    const auto task = upload_manager_->find(upload::UploadTaskKey{text});
+    if (!task) {
+      fail("TASK_NOT_FOUND", "upload task not found: " + text);
+    }
+
+    const auto state = task->state();
+    if (state != upload::UploadTaskState::Submitting &&
+        state != upload::UploadTaskState::Succeeded &&
+        state != upload::UploadTaskState::Failed) {
+      const auto result = task->submit();
+      if (!result) {
+        switch (result.error()) {
+        case upload::UploadTaskError::NotReady:
+          fail("NOT_READY", "upload task is not ready");
+        case upload::UploadTaskError::MissingImage:
+          fail("MISSING_IMAGE", "upload task has missing image");
+        case upload::UploadTaskError::InvalidState:
+          fail("INVALID_STATE", "upload task is in invalid state");
+        case upload::UploadTaskError::Cancelled:
+          fail("CANCELLED", "upload task has been cancelled");
+        default:
+          fail(upload_error_code(result.error()), "failed to submit upload task");
+        }
+      }
+    }
+
+    return gql::service::AwaitableObject<
+        std::shared_ptr<gql::tagimg::object::UploadTask>>(
+        std::make_shared<gql::tagimg::object::UploadTask>(
+            std::make_shared<UploadTaskModel>(text, task)));
   }
 
   gql::service::AwaitableScalar<IdType>
@@ -1489,7 +2074,7 @@ public:
 
   gql::service::AwaitableObject<
       std::shared_ptr<gql::tagimg::object::DeleteArtworkResult>>
-  applyDeleteArtwork(std::vector<IdType> ids) const {
+  applyDeleteArtworks(std::vector<IdType> ids) const {
     if (ids.empty()) {
       fail("INVALID_ARGUMENT", "ids must not be empty");
     }
@@ -1837,6 +2422,7 @@ private:
   std::shared_ptr<const TagimgRepository> repository_;
   std::shared_ptr<ClipEmbedder> clip_embedder_;
   std::vector<std::string> default_excluded_tag_ids_;
+  std::shared_ptr<upload::IUploadTaskManager> upload_manager_;
 };
 
 Value make_map(MapType fields) {
@@ -1866,12 +2452,20 @@ Value attach_error_codes(Value response) {
 
   static constexpr std::string_view kWrapper = "unknown error: ";
   static constexpr std::string_view kCodes[] = {
-      "INVALID_ARGUMENT",    "SERVICE_UNAVAILABLE",  "AI_UNAVAILABLE",
-      "INTERNAL_ERROR",      "QUERY_FAILED",         "UNKNOWN_TAG",
-      "UNKNOWN_ARTIST",      "UNKNOWN_IMAGE",        "NOT_FOUND",
-      "TIMEOUT",
-      "CANCELLED",           "TAG_NAME_CONFLICT",    "TAG_PARENT_NOT_FOUND",
-      "TAG_CYCLE"};
+      "INVALID_ARGUMENT",       "SERVICE_UNAVAILABLE", "AI_UNAVAILABLE",
+      "INTERNAL_ERROR",         "QUERY_FAILED",        "UNKNOWN_TAG",
+      "UNKNOWN_ARTIST",         "UNKNOWN_IMAGE",       "NOT_FOUND",
+      "TIMEOUT",                "CANCELLED",           "TAG_NAME_CONFLICT",
+      "TAG_PARENT_NOT_FOUND",   "TAG_CYCLE",           "INDEX_OUT_OF_RANGE",
+      "TASK_NOT_FOUND",         "INVALID_STATE",       "DUPLICATE_IMAGE_INDEX",
+      "METADATA_MISMATCH",      "IMAGE_TOO_LARGE",     "READER_FAILED",
+      "NOT_READY",              "MISSING_IMAGE",       "QUEUE_FULL",
+      "STAGING_FAILED",         "SCAN_FAILED",         "UPLOAD_FAILED",
+      "STORAGE_CLEANUP_FAILED", "REPOSITORY_FAILED"};
+  static constexpr std::string_view kRetryableCodes[] = {
+      "READER_FAILED",  "NOT_READY",      "QUEUE_FULL",    "STAGING_FAILED",
+      "SCAN_FAILED",    "UPLOAD_FAILED",  "REPOSITORY_FAILED",
+      "INTERNAL_ERROR"};
 
   auto fields = response.release<MapType>();
   for (auto &[name, value] : fields) {
@@ -1911,6 +2505,16 @@ Value attach_error_codes(Value response) {
         if (!code.empty()) {
           Value extensions(Type::Map);
           extensions.emplace_back("code", Value(std::string(code)));
+          bool retryable = false;
+          for (const std::string_view candidate : kRetryableCodes) {
+            if (code == candidate) {
+              retryable = true;
+              break;
+            }
+          }
+          if (retryable) {
+            extensions.emplace_back("retryable", Value(true));
+          }
           parts.emplace_back("extensions", std::move(extensions));
         }
       }
@@ -1974,10 +2578,12 @@ struct GraphQLService::Impl
        std::shared_ptr<const TagimgRepository> repository_ref,
        std::shared_ptr<ClipEmbedder> embedder_ref,
        std::shared_ptr<ConnectionRegistry> registry_ref,
-       std::vector<std::string> default_excluded_tag_ids)
+       std::vector<std::string> default_excluded_tag_ids,
+       std::shared_ptr<upload::IUploadTaskManager> upload_manager_ref)
       : runtime(std::move(runtime_ref)), repository(std::move(repository_ref)),
         clip_embedder(std::move(embedder_ref)),
-        registry(std::move(registry_ref)) {
+        registry(std::move(registry_ref)),
+        upload_manager(std::move(upload_manager_ref)) {
     if (!runtime || !repository || !clip_embedder) {
       throw std::invalid_argument(
           "GraphQLService requires a ServiceRuntime, a repository and a "
@@ -1997,7 +2603,7 @@ struct GraphQLService::Impl
       }
     }
     root = std::make_shared<Root>(runtime, repository, clip_embedder,
-                                  std::move(normalized));
+                                  std::move(normalized), upload_manager);
     query = std::make_shared<gql::tagimg::object::Query>(root);
     mutation = std::make_shared<gql::tagimg::object::Mutation>(root);
     operations = std::make_shared<gql::tagimg::Operations>(query, mutation);
@@ -2197,6 +2803,7 @@ struct GraphQLService::Impl
   std::shared_ptr<const TagimgRepository> repository;
   std::shared_ptr<ClipEmbedder> clip_embedder;
   std::shared_ptr<ConnectionRegistry> registry;
+  std::shared_ptr<upload::IUploadTaskManager> upload_manager;
   std::shared_ptr<Root> root;
   std::shared_ptr<gql::tagimg::object::Query> query;
   std::shared_ptr<gql::tagimg::object::Mutation> mutation;
@@ -2215,11 +2822,12 @@ GraphQLService::GraphQLService(
     std::shared_ptr<const TagimgRepository> tagimg_repository,
     std::shared_ptr<ClipEmbedder> clip_embedder,
     std::shared_ptr<ConnectionRegistry> connection_registry,
-    std::vector<std::string> default_excluded_tag_ids)
+    std::vector<std::string> default_excluded_tag_ids,
+    std::shared_ptr<upload::IUploadTaskManager> upload_manager)
     : impl_(std::make_shared<Impl>(
           std::move(runtime), std::move(tagimg_repository),
           std::move(clip_embedder), std::move(connection_registry),
-          std::move(default_excluded_tag_ids))) {
+          std::move(default_excluded_tag_ids), std::move(upload_manager))) {
 }
 
 GraphQLService::~GraphQLService() = default;
@@ -2240,6 +2848,13 @@ void GraphQLService::handle(
   if (content_type.rfind("application/json", 0) != 0) {
     callback(json_response(error_body("Content-Type must be application/json"),
                            drogon::k415UnsupportedMediaType));
+    return;
+  }
+  if (request->body().size() > kMaxGraphQLBodyBytes) {
+    callback(json_response(
+        error_body_with_code("INVALID_ARGUMENT",
+                             "request body exceeds 1 MiB"),
+        drogon::k413RequestEntityTooLarge));
     return;
   }
 

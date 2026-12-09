@@ -7,6 +7,7 @@
 #include "DeleteArtworkResultObject.h"
 #include "DeleteImageResultObject.h"
 #include "TagObject.h"
+#include "UploadTaskObject.h"
 
 #include "graphqlservice/internal/Schema.h"
 
@@ -43,11 +44,13 @@ service::ResolverMap Mutation::getResolvers() const noexcept
 		{ R"gql(updateTag)gql"sv, [this](service::ResolverParams&& params) { return resolveUpdateTag(std::move(params)); } },
 		{ R"gql(__typename)gql"sv, [this](service::ResolverParams&& params) { return resolve_typename(std::move(params)); } },
 		{ R"gql(addArtwork)gql"sv, [this](service::ResolverParams&& params) { return resolveAddArtwork(std::move(params)); } },
-		{ R"gql(updateImages)gql"sv, [this](service::ResolverParams&& params) { return resolveUpdateImages(std::move(params)); } },
-		{ R"gql(deleteArtworks)gql"sv, [this](service::ResolverParams&& params) { return resolveDeleteArtwork(std::move(params)); } },
 		{ R"gql(deleteImages)gql"sv, [this](service::ResolverParams&& params) { return resolveDeleteImages(std::move(params)); } },
+		{ R"gql(updateImages)gql"sv, [this](service::ResolverParams&& params) { return resolveUpdateImages(std::move(params)); } },
 		{ R"gql(rescanArtwork)gql"sv, [this](service::ResolverParams&& params) { return resolveRescanArtwork(std::move(params)); } },
 		{ R"gql(updateArtwork)gql"sv, [this](service::ResolverParams&& params) { return resolveUpdateArtwork(std::move(params)); } },
+		{ R"gql(deleteArtworks)gql"sv, [this](service::ResolverParams&& params) { return resolveDeleteArtworks(std::move(params)); } },
+		{ R"gql(createUploadTask)gql"sv, [this](service::ResolverParams&& params) { return resolveCreateUploadTask(std::move(params)); } },
+		{ R"gql(submitUploadTask)gql"sv, [this](service::ResolverParams&& params) { return resolveSubmitUploadTask(std::move(params)); } },
 		{ R"gql(addArtworkFromImages)gql"sv, [this](service::ResolverParams&& params) { return resolveAddArtworkFromImages(std::move(params)); } }
 	};
 }
@@ -98,13 +101,13 @@ service::AwaitableResolver Mutation::resolveRescanArtwork(service::ResolverParam
 	return service::ModifiedResult<response::IdType>::convert(std::move(result), std::move(params));
 }
 
-service::AwaitableResolver Mutation::resolveDeleteArtwork(service::ResolverParams&& params) const
+service::AwaitableResolver Mutation::resolveDeleteArtworks(service::ResolverParams&& params) const
 {
 	auto argIds = service::ModifiedArgument<response::IdType>::require<service::TypeModifier::List>("ids", params.arguments);
 	std::unique_lock resolverLock(_resolverMutex);
 	service::SelectionSetParams selectionSetParams { static_cast<const service::SelectionSetParams&>(params) };
 	auto directives = std::move(params.fieldDirectives);
-	auto result = _pimpl->applyDeleteArtwork(service::FieldParams { std::move(selectionSetParams), std::move(directives) }, std::move(argIds));
+	auto result = _pimpl->applyDeleteArtworks(service::FieldParams { std::move(selectionSetParams), std::move(directives) }, std::move(argIds));
 	resolverLock.unlock();
 
 	return service::ModifiedResult<DeleteArtworkResult>::convert(std::move(result), std::move(params));
@@ -172,6 +175,30 @@ service::AwaitableResolver Mutation::resolveUpdateImages(service::ResolverParams
 	return service::ModifiedResult<int>::convert(std::move(result), std::move(params));
 }
 
+service::AwaitableResolver Mutation::resolveCreateUploadTask(service::ResolverParams&& params) const
+{
+	auto argInput = service::ModifiedArgument<tagimg::CreateUploadTaskInput>::require("input", params.arguments);
+	std::unique_lock resolverLock(_resolverMutex);
+	service::SelectionSetParams selectionSetParams { static_cast<const service::SelectionSetParams&>(params) };
+	auto directives = std::move(params.fieldDirectives);
+	auto result = _pimpl->applyCreateUploadTask(service::FieldParams { std::move(selectionSetParams), std::move(directives) }, std::move(argInput));
+	resolverLock.unlock();
+
+	return service::ModifiedResult<UploadTask>::convert(std::move(result), std::move(params));
+}
+
+service::AwaitableResolver Mutation::resolveSubmitUploadTask(service::ResolverParams&& params) const
+{
+	auto argTaskId = service::ModifiedArgument<response::IdType>::require("taskId", params.arguments);
+	std::unique_lock resolverLock(_resolverMutex);
+	service::SelectionSetParams selectionSetParams { static_cast<const service::SelectionSetParams&>(params) };
+	auto directives = std::move(params.fieldDirectives);
+	auto result = _pimpl->applySubmitUploadTask(service::FieldParams { std::move(selectionSetParams), std::move(directives) }, std::move(argTaskId));
+	resolverLock.unlock();
+
+	return service::ModifiedResult<UploadTask>::convert(std::move(result), std::move(params));
+}
+
 service::AwaitableResolver Mutation::resolve_typename(service::ResolverParams&& params) const
 {
 	return service::Result<std::string>::convert(std::string{ R"gql(Mutation)gql" }, std::move(params));
@@ -209,15 +236,16 @@ rescan 为 true 时逐张重新扫描并合并扫描标签；任一图片失败�
 与其他未删除作品共用的图片保持关联。
 不存在的作品 ID 会被忽略；只要至少真正删除了一个作品，deleted 即为 true。
 ids 不能为空；包含非法 UUID 时整个请求失败并回滚。)md"sv, std::nullopt, schema->WrapType(introspection::TypeKind::NON_NULL, schema->LookupType(R"gql(DeleteArtworkResult)gql"sv)), {
-			schema::InputValue::Make(R"gql(ids)gql"sv, R"md()md"sv, schema->WrapType(introspection::TypeKind::LIST, schema->WrapType(introspection::TypeKind::NON_NULL, schema->LookupType(R"gql(ID)gql"sv))), R"gql()gql"sv)
+			schema::InputValue::Make(R"gql(ids)gql"sv, R"md()md"sv, schema->WrapType(introspection::TypeKind::NON_NULL, schema->WrapType(introspection::TypeKind::LIST, schema->WrapType(introspection::TypeKind::NON_NULL, schema->LookupType(R"gql(ID)gql"sv)))), R"gql()gql"sv)
 		}),
 		schema::Field::Make(R"gql(deleteImages)gql"sv, R"md(批量删除图片，单事务原子执行。
 
-图片会从所有关联作品中移除，作品可能因此变空；剩余图片的 position
-不重排，受影响作品的 updatedAt 会刷新。图片标签与 CLIP 向量级联清理。
-不存在的图片 ID 会被忽略并放入 missingIds；ids 不能为空；
-包含非法 UUID 时整个请求失败并回滚。外部原图与本地缓存不会删除。)md"sv, std::nullopt, schema->WrapType(introspection::TypeKind::NON_NULL, schema->LookupType(R"gql(DeleteImageResult)gql"sv)), {
-			schema::InputValue::Make(R"gql(ids)gql"sv, R"md()md"sv, schema->WrapType(introspection::TypeKind::LIST, schema->WrapType(introspection::TypeKind::NON_NULL, schema->LookupType(R"gql(ID)gql"sv))), R"gql()gql"sv)
+图片会从所有关联作品中移除，作品可能因此变空，但不会自动删除作品。
+剩余图片在作品内的 position 不重排；受影响的作会刷新 updatedAt。
+图片标签和 Chinese-CLIP 向量随图片级联删除；外部存储中的原图和本地
+缓存不会被删除。不存在的图片 ID 会被忽略并放入 missingIds。
+ids 不能为空；包含非法 UUID 时整个请求失败并回滚。)md"sv, std::nullopt, schema->WrapType(introspection::TypeKind::NON_NULL, schema->LookupType(R"gql(DeleteImageResult)gql"sv)), {
+			schema::InputValue::Make(R"gql(ids)gql"sv, R"md()md"sv, schema->WrapType(introspection::TypeKind::NON_NULL, schema->WrapType(introspection::TypeKind::LIST, schema->WrapType(introspection::TypeKind::NON_NULL, schema->LookupType(R"gql(ID)gql"sv)))), R"gql()gql"sv)
 		}),
 		schema::Field::Make(R"gql(updateArtwork)gql"sv, R"md(更新作品的标题、发布时间和标签，返回作品 ID。
 
@@ -246,6 +274,12 @@ parentId 省略表示不移动，clearParent: true 表示移到根节点。
 校验失败则整次更新回滚。添加和移除不能包含同一个标签；移除只解除图片
 与标签的关联，不删除标签本身。)md"sv, std::nullopt, schema->WrapType(introspection::TypeKind::NON_NULL, schema->LookupType(R"gql(Int)gql"sv)), {
 			schema::InputValue::Make(R"gql(input)gql"sv, R"md()md"sv, schema->WrapType(introspection::TypeKind::NON_NULL, schema->LookupType(R"gql(UpdateImagesInput)gql"sv)), R"gql()gql"sv)
+		}),
+		schema::Field::Make(R"gql(createUploadTask)gql"sv, R"md(创建一个上传任务；每张图片分配固定槽位和上传 URL。)md"sv, std::nullopt, schema->WrapType(introspection::TypeKind::NON_NULL, schema->LookupType(R"gql(UploadTask)gql"sv)), {
+			schema::InputValue::Make(R"gql(input)gql"sv, R"md()md"sv, schema->WrapType(introspection::TypeKind::NON_NULL, schema->LookupType(R"gql(CreateUploadTaskInput)gql"sv)), R"gql()gql"sv)
+		}),
+		schema::Field::Make(R"gql(submitUploadTask)gql"sv, R"md(提交上传任务；调用方应先轮询到 READY。)md"sv, std::nullopt, schema->WrapType(introspection::TypeKind::NON_NULL, schema->LookupType(R"gql(UploadTask)gql"sv)), {
+			schema::InputValue::Make(R"gql(taskId)gql"sv, R"md()md"sv, schema->WrapType(introspection::TypeKind::NON_NULL, schema->LookupType(R"gql(ID)gql"sv)), R"gql()gql"sv)
 		})
 	});
 }

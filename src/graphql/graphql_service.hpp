@@ -11,6 +11,7 @@
 #include "ai/clip_embedder.hpp"
 #include "db/tagimg_repository.hpp"
 #include "job/service_runtime.hpp"
+#include "upload/upload_task.hpp"
 
 namespace tagimg {
 
@@ -28,7 +29,9 @@ public:
                  std::shared_ptr<const TagimgRepository> tagimg_repository,
                  std::shared_ptr<ClipEmbedder> clip_embedder,
                  std::shared_ptr<ConnectionRegistry> connection_registry = {},
-                 std::vector<std::string> default_excluded_tag_ids = {});
+                 std::vector<std::string> default_excluded_tag_ids = {},
+                 std::shared_ptr<upload::IUploadTaskManager> upload_manager =
+                     {});
 
   ~GraphQLService();
 
