@@ -1,4 +1,5 @@
 import { createTagSearch } from "/tag-search.js";
+import { runTaskPool, DEFAULT_TASK_CONCURRENCY } from "/task-pool.js";
 
 (() => {
   "use strict";
@@ -636,7 +637,7 @@ import { createTagSearch } from "/tag-search.js";
 
     if (failure) {
       setNotice(
-        `已提交 ${count} 个作品，第 ${count + 1} 个失败：${failure.message}`,
+        `已提交 ${count} 个作品，其余提交失败：${failure.message}`,
         true,
       );
     } else {
@@ -694,13 +695,13 @@ import { createTagSearch } from "/tag-search.js";
 
     try {
       if (mode === "oneimg") {
+        // 每张图生成一个作品，最多 5 个提交并发；失败后停止领取新图片。
         let submitted = 0;
-        let failure = null;
-        for (const item of chosenItems) {
-          addSubmit.textContent = `提交中… ${submitted + 1}/${
-            chosenItems.length
-          }`;
-          try {
+        addSubmit.textContent = `提交中… 0/${chosenItems.length}`;
+        const errors = await runTaskPool(
+          chosenItems,
+          DEFAULT_TASK_CONCURRENCY,
+          async (item) => {
             await requestAddArtwork({
               imageIds: [item.id],
               title: title || item.id,
@@ -708,11 +709,10 @@ import { createTagSearch } from "/tag-search.js";
               rescan,
             });
             submitted += 1;
-          } catch (error) {
-            failure = error;
-            break;
-          }
-        }
+            addSubmit.textContent = `提交中… ${submitted}/${chosenItems.length}`;
+          },
+        );
+        const failure = errors.length > 0 ? errors[0] : null;
 
         if (submitted === 0) {
           showAddError(failure ? failure.message : "添加失败");

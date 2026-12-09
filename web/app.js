@@ -1,4 +1,5 @@
 import { createTagSearch } from "/tag-search.js";
+import { runTaskPool, DEFAULT_TASK_CONCURRENCY } from "/task-pool.js";
 import { uploadArtwork, UploadClientError } from "/upload-client.js";
 
 (() => {
@@ -1684,19 +1685,18 @@ import { uploadArtwork, UploadClientError } from "/upload-client.js";
     }
   }
 
-  function updateSingleProgress(payload, entry, index, total) {
-    const prefix = `第 ${index + 1}/${total} 张`;
-    if (payload.phase === "creating") {
-      addProgressText.textContent = `${prefix}：创建任务…`;
-    } else if (payload.phase === "uploading") {
-      addProgressText.textContent = `${prefix}：上传中…`;
-    } else if (payload.phase === "waiting-ready") {
-      addProgressText.textContent = `${prefix}：处理中…`;
-    } else if (payload.phase === "submitting") {
+  // 顶部状态行只显示聚合进度；单张图片的阶段由每行的 badge 表示。
+  // 并发时不能在共享状态行里写“第 N 张”，否则多个任务会互相覆盖。
+  function updateUploadAggregate(total, succeeded) {
+    addProgressText.textContent =
+      `已成功 ${succeeded}/${total} 张，正在处理…`;
+  }
+
+  // onImageStage 已经处理 uploading/uploaded/failed；这里只补提交阶段。
+  // 顶部状态行不在这里更新，避免并发任务互相覆盖。
+  function updateSingleEntryProgress(payload, entry) {
+    if (payload.phase === "submitting") {
       setEntryStage(entry, "committing");
-      addProgressText.textContent = `${prefix}：提交中…`;
-    } else if (payload.phase === "waiting-result") {
-      addProgressText.textContent = `${prefix}：等待入库…`;
     }
   }
 
@@ -1775,45 +1775,54 @@ import { uploadArtwork, UploadClientError } from "/upload-client.js";
         return;
       }
 
+      // 单图模式最多 5 个作品任务并发；任一张失败后停止领取新图片，
+      // 已在处理的继续完成，保留已经成功的作品。
       const total = selectedAddFiles.length;
+      const queue = selectedAddFiles.slice();
+      const concurrency = Math.min(DEFAULT_TASK_CONCURRENCY, total);
       let succeeded = 0;
-      let processed = 0;
       let failure = null;
 
-      while (selectedAddFiles.length > 0) {
-        const entry = selectedAddFiles[0];
-        const artwork = {
-          title: title || fileTitle(entry.file),
-          ...artworkBase,
-        };
-        addProgressText.textContent = `第 ${processed + 1}/${total} 张：准备上传…`;
-        try {
-          await uploadArtwork(
-            { artwork, images: [makeUploadImage(entry, tagRefs)] },
-            {
-              onProgress: (payload) =>
-                updateSingleProgress(payload, entry, processed, total),
-              onImageStage: (_index, stage, error) =>
-                setEntryStage(entry, stage, error),
-            },
-          );
-        } catch (error) {
-          failure = error;
-          setEntryStage(entry, "failed", error);
-          break;
-        }
+      addProgressText.textContent = `准备上传 ${total} 张，最多 ${concurrency} 张并发…`;
+      const errors = await runTaskPool(
+        queue,
+        concurrency,
+        async (entry) => {
+          const artwork = {
+            title: title || fileTitle(entry.file),
+            ...artworkBase,
+          };
+          updateUploadAggregate(total, succeeded);
+          try {
+            await uploadArtwork(
+              { artwork, images: [makeUploadImage(entry, tagRefs)] },
+              {
+                onProgress: (payload) =>
+                  updateSingleEntryProgress(payload, entry),
+                onImageStage: (_index, stage, error) =>
+                  setEntryStage(entry, stage, error),
+              },
+            );
+          } catch (error) {
+            setEntryStage(entry, "failed", error);
+            throw error;
+          }
 
-        setEntryStage(entry, "succeeded");
-        succeeded += 1;
-        processed += 1;
-        addNeedsRefresh = true;
-        const index = selectedAddFiles.indexOf(entry);
-        if (index >= 0) {
-          selectedAddFiles.splice(index, 1);
+          setEntryStage(entry, "succeeded");
+          succeeded += 1;
+          addNeedsRefresh = true;
+          const index = selectedAddFiles.indexOf(entry);
+          if (index >= 0) {
+            selectedAddFiles.splice(index, 1);
+          }
           URL.revokeObjectURL(entry.url);
-        }
-        renderAddFiles();
-        renderAddProgress();
+          renderAddFiles();
+          renderAddProgress();
+          updateUploadAggregate(total, succeeded);
+        },
+      );
+      if (errors.length > 0) {
+        failure = errors[0];
       }
 
       if (succeeded === 0) {
@@ -1823,7 +1832,7 @@ import { uploadArtwork, UploadClientError } from "/upload-client.js";
       }
       if (failure) {
         showAddError(
-          `已成功 ${succeeded} 张，后续上传失败：${uploadErrorMessage(failure)}`,
+          `已成功 ${succeeded} 张，其余上传失败：${uploadErrorMessage(failure)}`,
         );
         addProgressText.textContent = "部分图片上传失败，可重试";
         return;
@@ -2027,24 +2036,23 @@ import { uploadArtwork, UploadClientError } from "/upload-client.js";
     addSubmit.textContent = "提交中…";
     try {
       if (mode === "oneimg") {
+        // 每个实体生成一个作品，最多 5 个提交并发；失败后停止领取新实体。
         const submitted = [];
-        let failure = null;
-        for (let index = 0; index < parsed.ids.length; index += 1) {
-          const entityId = parsed.ids[index];
-          addSubmit.textContent = `提交中… ${index + 1}/${parsed.ids.length}`;
-          const input = {
-            entityIds: [entityId],
-            title: title || entityId,
-            ...shared,
-          };
-          try {
-            await requestAddArtwork(input);
+        addSubmit.textContent = `提交中… 0/${parsed.ids.length}`;
+        const errors = await runTaskPool(
+          parsed.ids,
+          DEFAULT_TASK_CONCURRENCY,
+          async (entityId) => {
+            await requestAddArtwork({
+              entityIds: [entityId],
+              title: title || entityId,
+              ...shared,
+            });
             submitted.push(entityId);
-          } catch (error) {
-            failure = error;
-            break;
-          }
-        }
+            addSubmit.textContent = `提交中… ${submitted.length}/${parsed.ids.length}`;
+          },
+        );
+        const failure = errors.length > 0 ? errors[0] : null;
 
         if (submitted.length === 0) {
           showAddError(failure ? failure.message : "添加失败");
@@ -2055,7 +2063,7 @@ import { uploadArtwork, UploadClientError } from "/upload-client.js";
         resetAddForm();
         if (failure) {
           setStatus(
-            `已提交 ${submitted.length} 个，后续提交失败：${failure.message}`,
+            `已提交 ${submitted.length} 个，其余提交失败：${failure.message}`,
             "error",
           );
         } else {
