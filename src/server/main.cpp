@@ -116,13 +116,12 @@ int main() {
     }
     switch (lookup->status) {
     case tagimg::TagPathLookupStatus::Found:
-      std::cout << "default excluded tag: " << path << " -> "
-                << lookup->tag_id << '\n';
+      std::cout << "default excluded tag: " << path << " -> " << lookup->tag_id
+                << '\n';
       default_excluded_tag_ids.push_back(lookup->tag_id);
       break;
     case tagimg::TagPathLookupStatus::NotFound:
-      std::cerr << "warning: default excluded tag not found: " << path
-                << '\n';
+      std::cerr << "warning: default excluded tag not found: " << path << '\n';
       break;
     case tagimg::TagPathLookupStatus::Ambiguous:
       std::cerr << "warning: default excluded tag path is ambiguous: " << path
@@ -191,8 +190,8 @@ int main() {
               << tagimg::to_string(health.error()) << std::endl;
   }
 
-  auto tagger = std::make_shared<tagimg::WdTagger>(
-      endpoint, config->ai.wd14_threshold);
+  auto tagger =
+      std::make_shared<tagimg::WdTagger>(endpoint, config->ai.wd14_threshold);
   // CLIP 与 tagger 共用同一个 sidecar；CPU 上 ViT-L/14 明显更慢，超时单独配置。
   auto embedder = std::make_shared<tagimg::ClipEmbedder>(
       endpoint, std::chrono::seconds(config->ai.clip_timeout_seconds));
@@ -215,12 +214,10 @@ int main() {
   image_processing.max_pixels = config->http.image_max_pixels;
   image_processing.timeout_seconds = config->http.image_timeout_seconds;
   image_processing.animated_quality =
-      config->http.image_animated_quality.value_or(
-          config->http.image_quality);
+      config->http.image_animated_quality.value_or(config->http.image_quality);
   image_processing.animated_speed =
       config->http.image_animated_speed.value_or(config->http.image_speed);
-  image_processing.animated_max_frames =
-      config->http.image_animated_max_frames;
+  image_processing.animated_max_frames = config->http.image_animated_max_frames;
   image_processing.animated_max_total_pixels =
       config->http.image_animated_max_total_pixels;
 
@@ -255,6 +252,9 @@ int main() {
   // 上传任务管理器是可选的：storage_id 为空时完全不启用上传入口，
   // 读接口和现有任务不受影响。
   std::shared_ptr<tagimg::upload::IUploadTaskManager> upload_manager;
+  // 上传任务管理器与 HTTP 上传入口共用同一个单图上限，并受存储上传上限约束。
+  const std::size_t upload_max_image_bytes = std::min(
+      config->upload.max_image_bytes, config->storage.max_upload_bytes);
   if (!config->storage.storage_id.empty()) {
     if (!image_cache || !image_cache->enabled()) {
       std::cerr << "upload requires an enabled image cache" << std::endl;
@@ -266,7 +266,8 @@ int main() {
     storage_config.storage_id = config->storage.storage_id;
     storage_config.connect_timeout_seconds =
         config->storage.connect_timeout_seconds;
-    storage_config.total_timeout_seconds = config->storage.total_timeout_seconds;
+    storage_config.total_timeout_seconds =
+        config->storage.total_timeout_seconds;
     storage_config.max_upload_bytes = config->storage.max_upload_bytes;
 
     auto storage_factory =
@@ -275,7 +276,12 @@ int main() {
                 std::move(storage_config)));
 
     tagimg::upload::UploadTaskManagerConfig upload_config;
-    upload_config.max_image_bytes = config->storage.max_upload_bytes;
+    upload_config.receive_stream_threads =
+        config->upload.receive_stream_threads;
+    upload_config.ingest_task_threads = config->upload.ingest_task_threads;
+    upload_config.max_active_tasks = config->upload.max_active_tasks;
+    upload_config.completed_task_limit = config->upload.completed_task_limit;
+    upload_config.max_image_bytes = upload_max_image_bytes;
 
     tagimg::upload::UploadTaskManagerDeps upload_deps;
     upload_deps.artwork_writer = tagimg_repository_shared;
@@ -291,9 +297,8 @@ int main() {
                 << static_cast<int>(made_manager.error()) << std::endl;
       return 2;
     }
-    upload_manager =
-        std::shared_ptr<tagimg::upload::IUploadTaskManager>(
-            std::move(*made_manager));
+    upload_manager = std::shared_ptr<tagimg::upload::IUploadTaskManager>(
+        std::move(*made_manager));
     std::cout << "upload enabled: max image bytes "
               << upload_config.max_image_bytes << std::endl;
   }
@@ -320,7 +325,7 @@ int main() {
   std::shared_ptr<tagimg::UploadService> upload_service;
   if (upload_manager) {
     upload_service = std::make_shared<tagimg::UploadService>(
-        upload_manager, config->storage.max_upload_bytes);
+        upload_manager, upload_max_image_bytes);
   }
 
   drogon::app().registerHandler(
@@ -374,8 +379,8 @@ int main() {
         tagimg::ImageStreamOptions options;
         options.image_id = std::move(image_id);
         options.size = request->getParameter("size");
-        options.context =
-            std::make_shared<tagimg::RequestContext>(request->getConnectionPtr());
+        options.context = std::make_shared<tagimg::RequestContext>(
+            request->getConnectionPtr());
 
         const std::string &download = request->getParameter("download");
         options.download = download == "1" || download == "true";

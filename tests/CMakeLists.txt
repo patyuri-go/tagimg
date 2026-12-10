@@ -17,6 +17,15 @@ target_link_libraries(tagimg_cache_test PRIVATE
 )
 gtest_discover_tests(tagimg_cache_test)
 
+add_executable(tagimg_config_test
+    common/config_test.cpp
+)
+target_link_libraries(tagimg_config_test PRIVATE
+    tagimg_config
+    GTest::gtest_main
+)
+gtest_discover_tests(tagimg_config_test)
+
 add_executable(tagimg_drogon_io_test
     drogon_io_test.cpp
 )

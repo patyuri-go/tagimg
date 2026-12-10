@@ -109,6 +109,21 @@ struct SearchConfig {
   std::vector<std::string> default_excluded_tag_paths;
 };
 
+// 上传任务管理器配置。upload 段可以省略，省略时使用这些默认值。
+struct UploadConfig {
+  // 接收流池线程数：只执行 write_from() 排入的字节落盘。
+  std::size_t receive_stream_threads = 4;
+  // 入库任务池线程数：只执行 submit() 后的扫描、上传与写库。
+  std::size_t ingest_task_threads = 2;
+  // 同时存在的活动任务上限。
+  std::size_t max_active_tasks = 64;
+  // 已完成任务在 find() 可见窗口内的数量上限。
+  std::size_t completed_task_limit = 1024;
+  // 单张图片允许写入暂存对象的最大字节数。实际生效值还会与
+  // storage.max_upload_bytes 取较小值。
+  std::size_t max_image_bytes = 32 * 1024 * 1024;
+};
+
 struct AppConfig {
   DatabaseConfig database;
   // 外部存储服务地址；图片内容与扫描下载都走这里。
@@ -121,6 +136,8 @@ struct AppConfig {
   AiConfig ai;
   // search 段可以省略，省略时不启用默认排除。
   SearchConfig search;
+  // upload 段可以省略，省略时上传管理器使用默认参数。
+  UploadConfig upload;
 };
 
 enum class ConfigError {

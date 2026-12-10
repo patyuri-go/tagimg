@@ -1,7 +1,7 @@
 #include "common/config.hpp"
 
-#include <cmath>
 #include <cctype>
+#include <cmath>
 #include <fstream>
 #include <iterator>
 #include <limits>
@@ -49,10 +49,9 @@ bool valid_tag_path(std::string_view path) {
   std::size_t start = 0;
   for (;;) {
     const std::size_t end = path.find("::", start);
-    const std::string_view segment =
-        path.substr(start, end == std::string_view::npos
-                               ? std::string_view::npos
-                               : end - start);
+    const std::string_view segment = path.substr(
+        start,
+        end == std::string_view::npos ? std::string_view::npos : end - start);
     if (segment.empty()) {
       return false;
     }
@@ -270,9 +269,8 @@ Result<AppConfig, ConfigError> load_config(const std::filesystem::path &path) {
     return std::nullopt;
   };
 
-  if (const auto error =
-          read_storage_positive("connect_timeout_seconds",
-                                source.connect_timeout_seconds)) {
+  if (const auto error = read_storage_positive(
+          "connect_timeout_seconds", source.connect_timeout_seconds)) {
     return *error;
   }
   if (const auto error = read_storage_positive("total_timeout_seconds",
@@ -290,6 +288,56 @@ Result<AppConfig, ConfigError> load_config(const std::filesystem::path &path) {
       return ConfigError::InvalidField;
     }
     source.max_upload_bytes = static_cast<std::size_t>(value);
+  }
+
+  // upload 段可选；写了就必须是对象，字段缺省时使用 UploadConfig 默认值。
+  const auto upload = root.find("upload");
+  if (upload != root.end()) {
+    if (!upload->is_object()) {
+      return ConfigError::InvalidField;
+    }
+
+    const auto read_upload_positive =
+        [&upload](const char *key, long long maximum,
+                  std::size_t &output) -> std::optional<ConfigError> {
+      const auto it = upload->find(key);
+      if (it == upload->end()) {
+        return std::nullopt;
+      }
+      if (!it->is_number_integer()) {
+        return ConfigError::InvalidField;
+      }
+      const auto value = it->get<long long>();
+      if (value < 1 || value > maximum) {
+        return ConfigError::InvalidField;
+      }
+      output = static_cast<std::size_t>(value);
+      return std::nullopt;
+    };
+
+    if (const auto error =
+            read_upload_positive("receive_stream_threads", 64,
+                                 config.upload.receive_stream_threads)) {
+      return *error;
+    }
+    if (const auto error = read_upload_positive(
+            "ingest_task_threads", 64, config.upload.ingest_task_threads)) {
+      return *error;
+    }
+    if (const auto error = read_upload_positive(
+            "max_active_tasks", 1'000'000, config.upload.max_active_tasks)) {
+      return *error;
+    }
+    if (const auto error =
+            read_upload_positive("completed_task_limit", 10'000'000,
+                                 config.upload.completed_task_limit)) {
+      return *error;
+    }
+    if (const auto error =
+            read_upload_positive("max_image_bytes", 1024LL * 1024 * 1024,
+                                 config.upload.max_image_bytes)) {
+      return *error;
+    }
   }
 
   // http 段是可选配置；写了就必须完整，避免监听地址悄悄退回默认值。
@@ -349,8 +397,8 @@ Result<AppConfig, ConfigError> load_config(const std::filesystem::path &path) {
       return std::nullopt;
     };
 
-    if (const auto error = read_http_integer(
-            "imageQuality", 1, 100, config.http.image_quality)) {
+    if (const auto error = read_http_integer("imageQuality", 1, 100,
+                                             config.http.image_quality)) {
       return *error;
     }
     if (const auto error =
@@ -362,8 +410,7 @@ Result<AppConfig, ConfigError> load_config(const std::filesystem::path &path) {
       return *error;
     }
     if (const auto error = read_http_integer(
-            "imageTimeoutSeconds", 1, 300,
-            config.http.image_timeout_seconds)) {
+            "imageTimeoutSeconds", 1, 300, config.http.image_timeout_seconds)) {
       return *error;
     }
 
@@ -399,9 +446,9 @@ Result<AppConfig, ConfigError> load_config(const std::filesystem::path &path) {
       return std::nullopt;
     };
 
-    if (const auto error = read_optional_http_integer(
-            "imageAnimatedQuality", 1, 100,
-            config.http.image_animated_quality)) {
+    if (const auto error =
+            read_optional_http_integer("imageAnimatedQuality", 1, 100,
+                                       config.http.image_animated_quality)) {
       return *error;
     }
     if (const auto error = read_optional_http_integer(
@@ -544,9 +591,8 @@ Result<AppConfig, ConfigError> load_config(const std::filesystem::path &path) {
     }
     config.ai.port = static_cast<std::uint16_t>(port_value);
 
-    if (const auto error =
-            read_integer("health_timeout_ms", 100, 10000,
-                         config.ai.health_timeout_ms)) {
+    if (const auto error = read_integer("health_timeout_ms", 100, 10000,
+                                        config.ai.health_timeout_ms)) {
       return *error;
     }
     if (const auto error = read_integer("threads", 1, 64, config.ai.threads)) {
@@ -567,7 +613,8 @@ Result<AppConfig, ConfigError> load_config(const std::filesystem::path &path) {
             read_integer("clip_threads", 1, 64, config.ai.clip_threads)) {
       return *error;
     }
-    if (const auto error = read_boolean("clip_preload", config.ai.clip_preload)) {
+    if (const auto error =
+            read_boolean("clip_preload", config.ai.clip_preload)) {
       return *error;
     }
     if (const auto error = read_boolean("clip_strict", config.ai.clip_strict)) {
@@ -578,8 +625,9 @@ Result<AppConfig, ConfigError> load_config(const std::filesystem::path &path) {
                                         config.ai.clip_timeout_seconds)) {
       return *error;
     }
-    if (const auto error = read_integer("clip_startup_timeout_seconds", 1, 1800,
-                                        config.ai.clip_startup_timeout_seconds)) {
+    if (const auto error =
+            read_integer("clip_startup_timeout_seconds", 1, 1800,
+                         config.ai.clip_startup_timeout_seconds)) {
       return *error;
     }
   } else {
@@ -617,8 +665,7 @@ Result<AppConfig, ConfigError> load_config(const std::filesystem::path &path) {
     const auto max_size = cache->find("maxSize");
     if (max_size != cache->end()) {
       if (max_size->is_string()) {
-        const auto parsed =
-            parse_readable_size(max_size->get<std::string>());
+        const auto parsed = parse_readable_size(max_size->get<std::string>());
         if (!parsed) {
           return ConfigError::InvalidField;
         }
@@ -671,8 +718,7 @@ Result<AppConfig, ConfigError> load_config(const std::filesystem::path &path) {
         if (!valid_tag_path(tag_path)) {
           return ConfigError::InvalidField;
         }
-        config.search.default_excluded_tag_paths.push_back(
-            std::move(tag_path));
+        config.search.default_excluded_tag_paths.push_back(std::move(tag_path));
       }
     }
   }

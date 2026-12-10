@@ -57,16 +57,6 @@ target_link_libraries(tagimg_ai PUBLIC
     tagimg_io
 )
 
-add_library(tagimg_config STATIC
-    src/common/config.cpp
-)
-target_include_directories(tagimg_config PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-)
-target_link_libraries(tagimg_config PUBLIC
-    nlohmann_json::nlohmann_json
-)
-
 add_library(tagimg_common STATIC
     src/common/image_size.cpp
     src/common/storage.cpp
@@ -75,6 +65,17 @@ add_library(tagimg_common STATIC
 )
 target_include_directories(tagimg_common PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+
+add_library(tagimg_config STATIC
+    src/common/config.cpp
+)
+target_include_directories(tagimg_config PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(tagimg_config PUBLIC
+    nlohmann_json::nlohmann_json
+    tagimg_common
 )
 
 add_library(tagimg_request STATIC
