@@ -593,12 +593,12 @@ input UploadDimensionsInput {
 }
 
 input UploadTagInput {
-  "已有标签 ID；与 name/category 二选一。"
+  "已有标签 ID；与 path 二选一。"
   id: ID
-  "新标签标准名；与 id 二选一。"
-  name: String
-  "新标签分类名，写入 wd14scan 下的分类；与 id 二选一。"
-  category: String
+  "完整标签标准名路径，用 :: 连接；与 id 二选一。"
+  path: String
+  "路径缺失时是否允许逐段创建；默认 false。"
+  allowCreate: Boolean = false
 }
 
 input UploadArtworkInput {

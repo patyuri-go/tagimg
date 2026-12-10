@@ -409,8 +409,8 @@ struct [[nodiscard("unnecessary construction")]] UploadTagInput
 	explicit UploadTagInput() noexcept;
 	explicit UploadTagInput(
 		std::optional<response::IdType> idArg,
-		std::optional<std::string> nameArg,
-		std::optional<std::string> categoryArg) noexcept;
+		std::optional<std::string> pathArg,
+		std::optional<bool> allowCreateArg) noexcept;
 	UploadTagInput(const UploadTagInput& other);
 	UploadTagInput(UploadTagInput&& other) noexcept;
 	~UploadTagInput();
@@ -419,8 +419,8 @@ struct [[nodiscard("unnecessary construction")]] UploadTagInput
 	UploadTagInput& operator=(UploadTagInput&& other) noexcept;
 
 	std::optional<response::IdType> id;
-	std::optional<std::string> name;
-	std::optional<std::string> category;
+	std::optional<std::string> path;
+	std::optional<bool> allowCreate;
 };
 
 struct [[nodiscard("unnecessary construction")]] UploadArtworkInput

@@ -254,6 +254,7 @@ add_library(tagimg_graphql STATIC
     src/graphql/UploadTaskErrorObject.cpp
     src/graphql/UploadTaskObject.cpp
     src/graphql/graphql_service.cpp
+    src/graphql/upload_tag_path.cpp
 )
 target_include_directories(tagimg_graphql PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src

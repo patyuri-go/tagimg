@@ -2741,6 +2741,24 @@ TagimgRepository::find_tag_by_path(std::string_view path) const {
   }
 }
 
+Result<bool, TagimgRepositoryError>
+TagimgRepository::tag_exists(std::string_view tag_id) const {
+  if (!is_uuid(tag_id)) {
+    return TagimgRepositoryError::InvalidArgument;
+  }
+  if (!impl_ || !impl_->pool) {
+    return TagimgRepositoryError::ConnectionFailed;
+  }
+
+  try {
+    db_detail::PoolLease lease(*impl_->pool);
+    soci::session &sql = impl_->pool->at(lease.position());
+    return count_rows(sql, kCountTagSql, std::string(tag_id)) > 0;
+  } catch (const std::exception &) {
+    return TagimgRepositoryError::QueryFailed;
+  }
+}
+
 Result<std::vector<ArtworkTagInfo>, TagimgRepositoryError>
 TagimgRepository::list_tag_children(
     const std::optional<std::string> &parent_id) const {

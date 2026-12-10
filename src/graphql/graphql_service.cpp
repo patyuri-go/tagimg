@@ -42,6 +42,7 @@
 #include "graphql/TagTreeNodeObject.h"
 #include "graphql/TagimgSchema.h"
 #include "graphql/UploadImageSlotObject.h"
+#include "graphql/upload_tag_path.hpp"
 #include "graphql/UploadResultObject.h"
 #include "graphql/UploadTaskErrorObject.h"
 #include "graphql/UploadTaskObject.h"
@@ -356,16 +357,6 @@ parse_local_datetime(std::string_view text) {
   return domain::LocalDateTime{
       std::chrono::duration_cast<domain::LocalDateTime::duration>(
           point.time_since_epoch())};
-}
-
-// 标签标准名/分类名不允许包含控制字符。
-bool contains_control(std::string_view text) {
-  for (const unsigned char byte : text) {
-    if (byte < 0x20 || byte == 0x7f) {
-      return true;
-    }
-  }
-  return false;
 }
 
 AddRequest to_add_request(gql::tagimg::AddArtworkInput input) {
@@ -1378,56 +1369,29 @@ public:
     create.image_count = input.images.size();
     create.images.reserve(input.images.size());
 
+    std::vector<graphql_upload::UploadTagInputValue> tag_values;
+    std::vector<std::size_t> image_tag_counts;
+    image_tag_counts.reserve(input.images.size());
+
     for (const auto &image : input.images) {
       domain::NewImage new_image;
+      std::size_t tag_count = 0;
       if (image.tags) {
-        new_image.tags.reserve(image.tags->size());
+        tag_count = image.tags->size();
+        new_image.tags.reserve(tag_count);
         for (const auto &tag : *image.tags) {
+          graphql_upload::UploadTagInputValue value;
           if (tag.id) {
-            const std::string tag_id = id_text(*tag.id);
-            if (!is_uuid(tag_id)) {
-              fail("INVALID_ARGUMENT", "tag id must be a valid uuid");
-            }
-            const std::string name =
-                tag.name ? trim_ascii(*tag.name) : std::string();
-            const std::string category =
-                tag.category ? trim_ascii(*tag.category) : std::string();
-            if (!name.empty() || !category.empty()) {
-              fail("INVALID_ARGUMENT",
-                   "tag with id must not have name or category");
-            }
-            new_image.tags.push_back(
-                domain::TagRef{domain::TagId{tag_id}, "", ""});
-          } else {
-            if (!tag.name || !tag.category) {
-              fail("INVALID_ARGUMENT",
-                   "tag must have either id or name and category");
-            }
-            const std::string name = trim_ascii(*tag.name);
-            const std::string category = trim_ascii(*tag.category);
-            if (name.empty() || category.empty()) {
-              fail("INVALID_ARGUMENT",
-                   "tag name and category must not be empty");
-            }
-            if (utf8_length(name) > kMaxTagNameLength ||
-                utf8_length(category) > kMaxTagNameLength) {
-              fail("INVALID_ARGUMENT",
-                   "tag name and category must be at most 255 characters");
-            }
-            if (name.find("::") != std::string::npos ||
-                category.find("::") != std::string::npos) {
-              fail("INVALID_ARGUMENT",
-                   "tag name and category must not contain ::");
-            }
-            if (contains_control(name) || contains_control(category)) {
-              fail("INVALID_ARGUMENT",
-                   "tag name and category must not contain control characters");
-            }
-            new_image.tags.push_back(
-                domain::TagRef{std::nullopt, name, category});
+            value.id = id_text(*tag.id);
           }
+          if (tag.path) {
+            value.path = *tag.path;
+          }
+          value.allow_create = tag.allowCreate.value_or(false);
+          tag_values.push_back(std::move(value));
         }
       }
+      image_tag_counts.push_back(tag_count);
 
       if (image.dimensions) {
         if (image.dimensions->width <= 0 || image.dimensions->height <= 0) {
@@ -1458,6 +1422,25 @@ public:
         new_image.taken_at = *taken_at;
       }
       create.images.push_back(std::move(new_image));
+    }
+
+    auto resolved_tags =
+        graphql_upload::resolve_upload_tags(*repository_, tag_values);
+    if (!resolved_tags.ok()) {
+      if (resolved_tags.error->code ==
+          graphql_upload::UploadTagResolveError::InvalidArgument) {
+        fail("INVALID_ARGUMENT", resolved_tags.error->message);
+      }
+      fail("QUERY_FAILED", resolved_tags.error->message);
+    }
+
+    std::size_t tag_offset = 0;
+    for (std::size_t index = 0; index < create.images.size(); ++index) {
+      for (std::size_t count = 0; count < image_tag_counts[index]; ++count) {
+        create.images[index].tags.push_back(
+            std::move(resolved_tags.tags[tag_offset]));
+        ++tag_offset;
+      }
     }
 
     const auto result = upload_manager_->create(std::move(create));

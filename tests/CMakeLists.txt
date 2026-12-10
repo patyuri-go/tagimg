@@ -95,6 +95,7 @@ add_executable(tagimg_db_test
     db/delete_artworks_test.cpp
     db/delete_images_test.cpp
     db/uploaded_artwork_writer_test.cpp
+    db/tag_exists_test.cpp
 )
 target_link_libraries(tagimg_db_test PRIVATE
     tagimg_config
@@ -115,6 +116,22 @@ else()
 endif()
 
 gtest_discover_tests(tagimg_db_test
+    PROPERTIES
+        ENVIRONMENT "TAGIMG_TEST_CONFIG=${TAGIMG_DB_TEST_CONFIG}"
+)
+
+add_executable(tagimg_graphql_test
+    graphql/upload_tag_path_test.cpp
+    graphql/schema_upload_tag_input_test.cpp
+)
+target_link_libraries(tagimg_graphql_test PRIVATE
+    tagimg_config
+    tagimg_db
+    tagimg_graphql
+    GTest::gmock
+    GTest::gtest_main
+)
+gtest_discover_tests(tagimg_graphql_test
     PROPERTIES
         ENVIRONMENT "TAGIMG_TEST_CONFIG=${TAGIMG_DB_TEST_CONFIG}"
 )

@@ -161,6 +161,11 @@ public:
   [[nodiscard]] Result<TagPathLookupResult, TagimgRepositoryError>
   find_tag_by_path(std::string_view path) const;
 
+  // 判断标签 ID 是否存在；非法 UUID 返回 InvalidArgument。
+  // 连接或查询失败返回 ConnectionFailed / QueryFailed。
+  [[nodiscard]] Result<bool, TagimgRepositoryError>
+  tag_exists(std::string_view tag_id) const;
+
   // 按父标签列出直接子标签；parent_id 为空表示列出所有顶层标签。
   [[nodiscard]] Result<std::vector<ArtworkTagInfo>, TagimgRepositoryError>
   list_tag_children(const std::optional<std::string> &parent_id) const;

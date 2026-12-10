@@ -646,14 +646,28 @@ tagimg::UploadDimensionsInput Argument<tagimg::UploadDimensionsInput>::convert(c
 template <>
 tagimg::UploadTagInput Argument<tagimg::UploadTagInput>::convert(const response::Value& value)
 {
+	const auto defaultValue = []()
+	{
+		response::Value values(response::Type::Map);
+		response::Value entry;
+
+		entry = response::Value(false);
+		values.emplace_back("allowCreate", std::move(entry));
+
+		return values;
+	}();
+
 	auto valueId = service::ModifiedArgument<response::IdType>::require<service::TypeModifier::Nullable>("id", value);
-	auto valueName = service::ModifiedArgument<std::string>::require<service::TypeModifier::Nullable>("name", value);
-	auto valueCategory = service::ModifiedArgument<std::string>::require<service::TypeModifier::Nullable>("category", value);
+	auto valuePath = service::ModifiedArgument<std::string>::require<service::TypeModifier::Nullable>("path", value);
+	auto pairAllowCreate = service::ModifiedArgument<bool>::find<service::TypeModifier::Nullable>("allowCreate", value);
+	auto valueAllowCreate = (pairAllowCreate.second
+		? std::move(pairAllowCreate.first)
+		: service::ModifiedArgument<bool>::require<service::TypeModifier::Nullable>("allowCreate", defaultValue));
 
 	return tagimg::UploadTagInput {
 		std::move(valueId),
-		std::move(valueName),
-		std::move(valueCategory)
+		std::move(valuePath),
+		std::move(valueAllowCreate)
 	};
 }
 
@@ -1391,33 +1405,33 @@ UploadDimensionsInput& UploadDimensionsInput::operator=(UploadDimensionsInput&& 
 
 UploadTagInput::UploadTagInput() noexcept
 	: id {}
-	, name {}
-	, category {}
+	, path {}
+	, allowCreate {}
 {
 	// Explicit definition to prevent ODR violations when LTO is enabled.
 }
 
 UploadTagInput::UploadTagInput(
 		std::optional<response::IdType> idArg,
-		std::optional<std::string> nameArg,
-		std::optional<std::string> categoryArg) noexcept
+		std::optional<std::string> pathArg,
+		std::optional<bool> allowCreateArg) noexcept
 	: id { std::move(idArg) }
-	, name { std::move(nameArg) }
-	, category { std::move(categoryArg) }
+	, path { std::move(pathArg) }
+	, allowCreate { std::move(allowCreateArg) }
 {
 }
 
 UploadTagInput::UploadTagInput(const UploadTagInput& other)
 	: id { service::ModifiedArgument<response::IdType>::duplicate<service::TypeModifier::Nullable>(other.id) }
-	, name { service::ModifiedArgument<std::string>::duplicate<service::TypeModifier::Nullable>(other.name) }
-	, category { service::ModifiedArgument<std::string>::duplicate<service::TypeModifier::Nullable>(other.category) }
+	, path { service::ModifiedArgument<std::string>::duplicate<service::TypeModifier::Nullable>(other.path) }
+	, allowCreate { service::ModifiedArgument<bool>::duplicate<service::TypeModifier::Nullable>(other.allowCreate) }
 {
 }
 
 UploadTagInput::UploadTagInput(UploadTagInput&& other) noexcept
 	: id { std::move(other.id) }
-	, name { std::move(other.name) }
-	, category { std::move(other.category) }
+	, path { std::move(other.path) }
+	, allowCreate { std::move(other.allowCreate) }
 {
 }
 
@@ -1438,8 +1452,8 @@ UploadTagInput& UploadTagInput::operator=(const UploadTagInput& other)
 UploadTagInput& UploadTagInput::operator=(UploadTagInput&& other) noexcept
 {
 	id = std::move(other.id);
-	name = std::move(other.name);
-	category = std::move(other.category);
+	path = std::move(other.path);
+	allowCreate = std::move(other.allowCreate);
 
 	return *this;
 }
@@ -1812,9 +1826,9 @@ void AddTypesToSchema(const std::shared_ptr<schema::Schema>& schema)
 		schema::InputValue::Make(R"gql(height)gql"sv, R"md()md"sv, schema->WrapType(introspection::TypeKind::NON_NULL, schema->LookupType(R"gql(Int)gql"sv)), R"gql()gql"sv)
 	});
 	typeUploadTagInput->AddInputValues({
-		schema::InputValue::Make(R"gql(id)gql"sv, R"md(已有标签 ID；与 name/category 二选一。)md"sv, schema->LookupType(R"gql(ID)gql"sv), R"gql()gql"sv),
-		schema::InputValue::Make(R"gql(name)gql"sv, R"md(新标签标准名；与 id 二选一。)md"sv, schema->LookupType(R"gql(String)gql"sv), R"gql()gql"sv),
-		schema::InputValue::Make(R"gql(category)gql"sv, R"md(新标签分类名，写入 wd14scan 下的分类；与 id 二选一。)md"sv, schema->LookupType(R"gql(String)gql"sv), R"gql()gql"sv)
+		schema::InputValue::Make(R"gql(id)gql"sv, R"md(已有标签 ID；与 path 二选一。)md"sv, schema->LookupType(R"gql(ID)gql"sv), R"gql()gql"sv),
+		schema::InputValue::Make(R"gql(path)gql"sv, R"md(完整标签标准名路径，用 :: 连接；与 id 二选一。)md"sv, schema->LookupType(R"gql(String)gql"sv), R"gql()gql"sv),
+		schema::InputValue::Make(R"gql(allowCreate)gql"sv, R"md(路径缺失时是否允许逐段创建；默认 false。)md"sv, schema->LookupType(R"gql(Boolean)gql"sv), R"gql(false)gql"sv)
 	});
 	typeUploadArtworkInput->AddInputValues({
 		schema::InputValue::Make(R"gql(title)gql"sv, R"md()md"sv, schema->LookupType(R"gql(String)gql"sv), R"gql()gql"sv),
